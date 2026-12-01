@@ -42,3 +42,18 @@ export function clearSessionState() {
     sessionStorage.removeItem(KEY);
   } catch { }
 }
+
+export function clearVideoSessionState() {
+  try {
+    const existing = loadSessionState();
+    if (!existing) return;
+    saveSessionState({
+      sourceType: existing.sourceType,
+      videoSessionId: null,
+      customVideoUrl: undefined,
+      customVideoName: undefined,
+      selectedDetectionId: null,
+      videoDimensions: null,
+    });
+  } catch { }
+}

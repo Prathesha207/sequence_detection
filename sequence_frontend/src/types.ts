@@ -1,18 +1,60 @@
 export type ThemeMode = 'pond-light' | 'pond-dark' | 'nature';
 
-export type StreamSourceType = 'sample-pond' | 'oak-camera' | 'uploaded-video' | 'webcam';
+export type StreamSourceType = 'oak-camera' | 'uploaded-video' | 'webcam';
 
-export type StepStatus = 'waiting' | 'doing' | 'confirming' | 'warning' | 'done' | 'ooo' | 'taken_back' | 'missing';
+export type StepStatus =
+  | 'waiting'
+  | 'doing'
+  | 'taken'
+  | 'confirming'
+  | 'warning'
+  | 'done'
+  | 'out_of_order'
+  | 'undone'
+  | 'missing'
+  | 'OK'
+  | 'OUT OF ORDER'
+  | 'REMOVED'
+  | 'MISSING'
+  | 'UNCERTAIN';
+
+export interface MLSequenceItem {
+  kind?: string;
+  step: number;
+  label: string;
+  t?: number | null;
+  took?: number | null;
+  in_order?: boolean | null;
+  detected?: number | null;
+  note?: string;
+  text?: string;
+  color?: string;
+}
 
 export interface SOPStep {
   id: number;
+  step?: number;
   label: string;
   st: StepStatus;
-  at?: number | null;      // Time in seconds when step finished
-  took?: number | null;    // Duration in seconds
-  det?: number | null;     // Detection confidence %
-  taken?: boolean;         // Part taken (step in progress)
-  note?: string;           // Out of order, warning, or deviation explanation
+  kind?: string;
+  status?: string;
+  at?: number | null;        // Time in seconds when step finished
+  t?: number | null;         // ML raw completion/event time in seconds
+  took?: number | null;      // Duration in seconds
+  start_s?: number | null;   // Final report start time
+  done_s?: number | null;    // Final report completion time
+  duration_s?: number | null;// Final report duration
+  shown_at_s?: number | null;
+  found_after_s?: boolean;
+  det?: number | null;       // Detection %
+  detected?: number | null;
+  detected_pct?: number | null;
+  in_order?: boolean | null;
+  taken?: boolean;
+  note?: string;
+  evidence?: string;
+  text?: string;
+  color?: string;
 }
 
 export interface SOPModel {
@@ -35,29 +77,24 @@ export interface DetectionBox {
   width: number;
   height: number;
   bbox?: [number, number, number, number];
-  provisional?: boolean;
-  statusEvent?: string;
-  handDetected?: boolean;
 }
 
-// Detection entity for workpiece objects on canvas
 export type DetectionEntity = DetectionBox;
 
-export type AnomalyType = 'NONE' | 'ANOMALY' | 'OUT_OF_ORDER' | 'DEVIATION' | 'WARMING' | 'UNKNOWN';
+export type AnomalyType = 'NONE' | 'ANOMALY' | 'DEVIATION' | 'UNKNOWN';
 
 export interface AnomalyStatus {
   isAnomaly: boolean;
   type: AnomalyType | string;
   message: string;
   subMessage: string;
+  mlStatus?: string;
+  statusColor?: string;
   doingStep?: number | null;
   doingLabel?: string;
-  verdict?: 'NORMAL' | 'ANOMALY' | null;
+  verdict?: 'NORMAL' | 'ANOMALY' | 'UNCERTAIN' | null;
   detectedCount?: number;
   expectedCount?: number;
-  difference?: number;
-  foreignSpecies?: string[];
-  foreignCount?: number;
 }
 
 export interface CameraConfig {

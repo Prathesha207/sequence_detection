@@ -77,7 +77,7 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
         .map((box, idx) => {
           const isSelected = String(box.id) === String(selectedDetectionId);
           const isAnomaly = Boolean(box.isAnomaly);
-          const isHand = Boolean(box.species?.toLowerCase() === 'hand' || box.handDetected);
+          const isHand = Boolean(box.species?.toLowerCase() === 'hand');
 
           const palette = getThemePalette(isAnomaly);
           const displayLabel = formatLabel(box.species);

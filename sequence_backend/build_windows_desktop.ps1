@@ -101,28 +101,36 @@ if ($Acceleration -eq 'cuda') {
   }
 }
 
-# 2. Install backend + TrayCount ML requirements
+# 2. Install backend + SOP Sequence ML requirements
 $ReqFile = Join-Path $BackendDir 'requirements.txt'
 if (Test-Path $ReqFile) {
   & $VenvPython -m pip install --prefer-binary -r $ReqFile
   if ($LASTEXITCODE -ne 0) { throw 'Failed to install backend requirements.txt.' }
 }
+& $VenvPython -m pip install --prefer-binary --no-deps mediapipe==1.2.3
+if ($LASTEXITCODE -ne 0) {
+  & $VenvPython -m pip install --prefer-binary --no-deps mediapipe==1.2.0
+  if ($LASTEXITCODE -ne 0) {
+    & $VenvPython -m pip install --prefer-binary --no-deps mediapipe
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to install mediapipe (--no-deps).' }
+  }
+}
 
-# 3. Install bundled TrayCount wheel
+# 3. Install bundled sop_sequence wheel
 $WhlDir = Join-Path $BackendDir 'app\ml\whl'
 $SearchRoot = if (Test-Path $WhlDir) { $WhlDir } else { Join-Path $BackendDir 'app\ml' }
-$TrayCountWheel = Get-ChildItem -Path $SearchRoot -Filter 'traycount-*.whl' -Recurse |
+$SopWheel = Get-ChildItem -Path $SearchRoot -Filter 'sop_sequence-*.whl' -Recurse |
   Sort-Object {
-    if ($_.Name -match 'traycount-([0-9]+(\.[0-9]+)*)') {
+    if ($_.Name -match 'sop_sequence-([0-9]+(\.[0-9]+)*)') {
       try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
     } else {
       [System.Version]'0.0.0'
     }
   } -Descending | Select-Object -First 1
-if (-not $TrayCountWheel) { throw 'The bundled traycount wheel is missing from app\ml\whl.' }
+if (-not $SopWheel) { throw 'The bundled sop_sequence wheel is missing from app\ml\whl.' }
 
-& $VenvPython -m pip install --prefer-binary --no-deps --force-reinstall $TrayCountWheel.FullName
-if ($LASTEXITCODE -ne 0) { throw "Failed to install $($TrayCountWheel.Name)." }
+& $VenvPython -m pip install --prefer-binary --no-deps --force-reinstall --no-cache-dir $SopWheel.FullName
+if ($LASTEXITCODE -ne 0) { throw "Failed to install $($SopWheel.Name)." }
 
 if (-not $SkipPyInstaller -or -not (Test-Path (Join-Path $BackendDir 'dist\backend\backend.exe'))) {
   Push-Location $BackendDir
@@ -144,13 +152,14 @@ if (-not $SkipPyInstaller -or -not (Test-Path (Join-Path $BackendDir 'dist\backe
       '--copy-metadata', 'timm',
       '--copy-metadata', 'safetensors',
       '--copy-metadata', 'huggingface_hub',
+      '--copy-metadata', 'sop-sequence',
       '--collect-all', 'app', '--collect-all', 'fastapi', '--collect-all', 'starlette', '--collect-all', 'uvicorn',
       '--collect-all', 'sqlalchemy', '--collect-all', 'cv2', '--collect-all', 'torch', '--collect-all', 'torchvision',
       '--collect-all', 'ultralytics', '--collect-all', 'depthai',
       '--collect-all', 'av', '--collect-all', 'mediapipe',
       '--collect-all', 'scipy', '--collect-all', 'imageio_ffmpeg',
       '--collect-all', 'timm', '--collect-all', 'safetensors', '--collect-all', 'huggingface_hub',
-      '--collect-all', 'traycount'
+      '--collect-all', 'openpyxl', '--collect-all', 'sop_sequence'
     )
     & $VenvPython -m PyInstaller @PyInstallerArgs
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }

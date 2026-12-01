@@ -16,7 +16,7 @@ import { getApiBaseUrl } from './lib/api';
 import { cameraService } from './components/service/cameraService';
 import { resetBBoxCache, mapDetections } from './utils/mlDataMapper';
 import { DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT } from './utils/constants';
-import { loadSessionState, saveSessionState, clearSessionState } from './utils/sessionPersistence';
+import { loadSessionState, saveSessionState, clearSessionState, clearVideoSessionState } from './utils/sessionPersistence';
 import { selectAndLoadModel, loadModelSteps } from './utils/modelService';
 import { useTrainingStore } from './store/trainingStore';
 import { TrainingWorkspace } from './components/training/TrainingWorkspace';
@@ -174,8 +174,22 @@ export default function App() {
 
   // ─── 6. Derived Source States ──────────────────────────────────────
   const backendStats = useInferenceStore(state => state.stats);
-  const isVideoSource = sourceType === 'sample-pond' || sourceType === 'uploaded-video';
+  const isVideoSource = sourceType === 'uploaded-video';
   const isCameraSource = sourceType === 'oak-camera' || sourceType === 'webcam';
+
+  const pendingVideoResetRef = useRef<Promise<void> | null>(null);
+  const resetVideoBackendSession = (sid: string | null) => {
+    if (!sid) return;
+    const req = fetch(`${getApiBaseUrl()}/video/reset/${sid}`, { method: 'POST' })
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (pendingVideoResetRef.current === req) {
+          pendingVideoResetRef.current = null;
+        }
+      });
+    pendingVideoResetRef.current = req;
+  };
 
   // ─── 7. Video Pipeline ─────────────────────────────────────────────
   const video = useVideoPipeline({
@@ -190,6 +204,8 @@ export default function App() {
     setCameraStartingState: camera.setCameraStartingState,
     setSourceType,
     setIsStarting,
+    setLastVideoFrame,
+    pendingBackendResetRef: pendingVideoResetRef,
   });
 
   const hasActiveVideo = isVideoSource && Boolean(video.customVideoUrl || video.customVideoName);
@@ -305,7 +321,7 @@ export default function App() {
     if (!saved) return;
 
     const st = (saved.sourceType || sourceType) as StreamSourceType;
-    const isVideo = st === 'uploaded-video' || st === 'sample-pond';
+    const isVideo = st === 'uploaded-video';
     const isCamera = st === 'oak-camera' || st === 'webcam';
     const savedIsRunning = (saved as any).isRunning;
 
@@ -326,11 +342,16 @@ export default function App() {
           if (!data) return;
 
           // Sync backend authoritative stats and detections
+          const resolvedModel = data.model || data.status_bar?.model;
+          if (resolvedModel && !useInferenceStore.getState().activeModel) {
+            useInferenceStore.getState().setActiveModel(resolvedModel);
+          }
           useInferenceStore.getState().setStats(data);
           if (data.fps) setFps(data.fps);
-          if (data.frames_processed) {
-            setFramesProcessed(data.frames_processed);
-            setUptimeSeconds(Math.floor(data.frames_processed / (data.fps || 30)));
+          const frameCount = typeof data.frame === 'number' ? data.frame : 0;
+          if (frameCount > 0) {
+            setFramesProcessed(frameCount);
+            setUptimeSeconds(Math.floor(frameCount / (data.fps || 30)));
           }
           if (data.video_width && data.video_height) {
             video.setVideoDimensions({ width: data.video_width, height: data.video_height });
@@ -339,11 +360,16 @@ export default function App() {
           const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
           const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
           const incomingDetections = mapDetections(data, vw, vh);
-          if (data.status !== 'HAND' && !data.hand_detected && incomingDetections.length > 0) {
+          if (incomingDetections.length > 0) {
             setDetections(incomingDetections);
           }
 
-          const backendIsRunning = data.status === 'processing' || data.status === 'warming' || data.status === 'queued';
+          const activeMlStates = new Set([
+            'processing', 'queued', 'INSPECTING', 'STEP IN PROGRESS', 'OUT OF ORDER', 'PAUSED',
+          ]);
+          const backendIsRunning =
+            data.session_status === 'processing' ||
+            (activeMlStates.has(String(data.status || '')) && !data.final);
 
           if (backendIsRunning) {
             if (!savedIsRunning) {
@@ -354,7 +380,7 @@ export default function App() {
             if (savedIsRunning) {
               setIsRunning(false);
               addLog('Video inference was already stopped on the backend.', 'info');
-            } else if (incomingDetections.length > 0 || (data.frames_processed || 0) > 0) {
+            } else if (incomingDetections.length > 0 || frameCount > 0) {
               addLog('🔄 Page refreshed — restored inference stats and detections.', 'info');
             }
           }
@@ -572,32 +598,17 @@ export default function App() {
 
   const uploadTriggerRef = React.useRef<(() => void) | null>(null);
 
-  const handleResetVideo = async () => {
-
+  const resetVideoRunAndClearSession = () => {
+    const prevSid = video.videoSessionId;
     setSelectedDetectionId(null);
-    setIsRunning(false);
-    setDetections([]);
-    useInferenceStore.getState().resetStats();
-    useInferenceStore.getState().setActiveModel('');
-    resetBBoxCache();
-    inference.setFramesProcessed(0);
-    inference.setFps(0);
     inference.setUptimeSeconds(0);
     sourceStateCache.current.video = null;
-    setLastVideoFrame(undefined);
-    // Stop and clear backend session if one is active
-    if (video.videoSessionId) {
-      try {
-        await fetch(`${getApiBaseUrl()}/video/clear/${video.videoSessionId}`, { method: 'POST' });
-      } catch { }
-    }
-    // Clear the video pipeline state so the upload card shows again
-    video.setCustomVideoUrl(undefined);
-    video.setLocalPreviewUrl(undefined);
-    video.setVideoSessionId(null);
-    video.setCustomVideoName(undefined);
-    // Clear persisted session so a refresh after reset shows the upload card, not auto-resume
-    clearSessionState();
+    video.handleClearVideo();
+    resetVideoBackendSession(prevSid);
+  };
+
+  const handleResetVideo = () => {
+    resetVideoRunAndClearSession();
     showToast('info', 'Video and all detection cards cleared');
     addLog('Video cleared • Detection cards and counts reset.', 'info');
   };
@@ -663,7 +674,7 @@ export default function App() {
 
   // Wrap toggle/stop/resume to pass startVideoInference
   const handleToggleRunning = async () => {
-    if (sourceType === 'uploaded-video' || sourceType === 'sample-pond') {
+    if (sourceType === 'uploaded-video') {
       if (!video.videoSessionId && !video.customVideoUrl) {
         uploadTriggerRef.current?.();
         return;
@@ -688,6 +699,13 @@ export default function App() {
     await inference.handleToggleRunning(video.startVideoInference);
   };
   const handleStopInference = async () => {
+    if (isVideoSource) {
+      resetVideoRunAndClearSession();
+      showToast('info', 'Inference stopped • Video cleared and ready for new run');
+      addLog('Inference stopped • Canvas, detections, and cards cleared.', 'info');
+      return;
+    }
+
     camera.setCameraStartingState('ready');
     setSelectedDetectionId(null);
     // Clear last frames so the canvas goes blank
@@ -697,38 +715,25 @@ export default function App() {
     sourceStateCache.current.video = null;
     sourceStateCache.current.camera = null;
 
-    // Stop camera streaming if it's a live camera source
-    if (isCameraSource && camera.isStreaming) {
-      camera.setIsStreaming(false);
-      try { await cameraService.stopStream(); } catch { }
-    }
-
-    // Let the inference loop handle stopping backend + clearing stats/detections
-    await inference.handleStopInference();
-
-    // Clear the video pipeline so the upload card shows again (video mode)
-    if (isVideoSource) {
-      if (video.videoSessionId) {
-        try {
-          await fetch(`${getApiBaseUrl()}/video/clear/${video.videoSessionId}`, { method: 'POST' });
-        } catch { }
-      }
-      video.setCustomVideoUrl(undefined);
-      video.setLocalPreviewUrl(undefined);
-      video.setVideoSessionId(null);
-      video.setCustomVideoName(undefined);
-    }
-
-    // Clear camera recording state (camera mode)
-    if (isCameraSource) {
+    // Clear camera recording state (camera mode) first so UI clears instantly
+    if (isCameraSource && video.cameraRecordSessionId) {
       video.clearCameraRecording();
     }
 
-    // Clear persisted session so refresh shows a clean state
-    clearSessionState();
+    // Clear stats/detections immediately and signal backend stop
+    await inference.handleStopInference();
+
+    // Stop camera streaming if it's a live camera source
+    if (isCameraSource && camera.isStreaming) {
+      camera.setIsStreaming(false);
+      cameraService.stopStream().catch(() => { });
+    }
+
+    // Clear persisted video session while preserving sourceType
+    clearVideoSessionState();
   };
   const handleResumeInference = async () => {
-    if (sourceType === 'uploaded-video' || sourceType === 'sample-pond') {
+    if (sourceType === 'uploaded-video') {
       if (!video.videoSessionId && !video.customVideoUrl) {
         uploadTriggerRef.current?.();
         return;
@@ -877,7 +882,7 @@ export default function App() {
             addLog(`Switched view mode to: ${mode.toUpperCase()}`, 'info');
           }}
           onStartTraining={async () => {
-            const isVideoMode = sourceType === 'uploaded-video' || sourceType === 'sample-pond';
+            const isVideoMode = sourceType === 'uploaded-video';
             if (isVideoMode && !selectedDatasetVideo) {
               showToast('warning', 'Please upload a training video first');
               return;
@@ -989,6 +994,7 @@ export default function App() {
                   selectedDetectionId={selectedDetectionId}
                   onSelectDetection={setSelectedDetectionId}
                   onCustomVideoUploaded={video.handleVideoUploaded}
+                  onClearCustomVideo={handleClearCustomVideo}
                   cameraStartingState={camera.cameraStartingState}
                   onCameraDeviceChange={camera.setIsCameraDeviceActive}
 

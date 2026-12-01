@@ -71,6 +71,15 @@ def list_training_detectors():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.get("/setup-status")
+def get_detection_setup_status(refresh: bool = Query(False)):
+    """Check whether sop_sequence 1.0.9 object detection environments & weights are ready."""
+    try:
+        return training_service.check_detection_setup(refresh=refresh)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.get("/config")
 def get_training_config():
     """Return wheel detector options, DB-saved output folder, workspace path, and wheel config."""
@@ -84,6 +93,7 @@ def get_training_config():
             "default_output_dir": training_service.get_default_output_dir(),
             "detectors": list_training_detectors(),
             "wheel_config": training_service.get_wheel_config(),
+            "detection_setup": training_service.check_detection_setup(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

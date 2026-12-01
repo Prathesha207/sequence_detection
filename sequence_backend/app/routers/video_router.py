@@ -512,8 +512,13 @@ async def start_video_inference(
                 raise HTTPException(status_code=404, detail=str(e))
             session["model_name"] = resolved_model
             if isinstance(session.get("stats"), dict):
-                session["stats"]["model_name"] = resolved_model
-                session["stats"]["active_model"] = resolved_model
+                session["stats"]["model"] = resolved_model
+                try:
+                    resolved_steps = seqinf.model_steps(resolved_model)
+                    session["stats"]["steps"] = resolved_steps
+                    session["stats"]["steps_total"] = len(resolved_steps)
+                except Exception:
+                    pass
             if session.get("session_dir") and session.get("inference_video_path"):
                 _save_session_meta(
                     session_id=session_id,
@@ -534,7 +539,10 @@ async def start_video_inference(
             except Exception as e:
                 logger.warning(f"Auto-stopping camera inference before starting video run: {e}")
 
-        # If an active background task is currently running, await stopping it so _gpu_lock is released
+        # Stop any other active video sessions so they cannot hold _gpu_lock or leak stale streams
+        await ml_inference_service.stop_other_sessions(exclude_session_id=session_id, timeout=3.0)
+
+        # If an active background task for this session is currently running, await stopping it so _gpu_lock is released
         if session.get("is_task_active", False):
             await ml_inference_service.stop_session(session_id, timeout=2.5)
             # Wait up to 3s for the old task to fully exit and release _gpu_lock
@@ -615,11 +623,9 @@ async def get_status(session_id: str):
 @router.post("/stop/{session_id}")
 async def stop_video(session_id: str):
     try:
-        await _ensure_session_exists(session_id)
-        status = ml_inference_service.get_status(session_id)
-        if not status:
+        if session_id not in ml_inference_service.sessions:
             return JSONResponse(status_code=404, content={"message": "Session not found."})
-        
+
         # BUGFIX: bound the wait so a wedged task can't hang this request
         # (see stop_session() docstring in video_inference_service.py).
         await ml_inference_service.stop_session(session_id, timeout=3.0)
@@ -634,11 +640,7 @@ async def stop_video(session_id: str):
 @router.post("/clear/{session_id}")
 async def clear_video_session(session_id: str):
     try:
-        session = await _ensure_session_exists(session_id)
-        if session:
-            await ml_inference_service.stop_session(session_id, timeout=3.0)
-            ml_inference_service.clear_session_files(session_id)
-            ml_inference_service.sessions.pop(session_id, None)
+        await ml_inference_service.clear_session(session_id, timeout=3.0)
         return {"status": "cleared", "session_id": session_id}
     except HTTPException:
         raise
@@ -650,22 +652,7 @@ async def clear_video_session(session_id: str):
 @router.post("/reset/{session_id}")
 async def reset_video_session(session_id: str):
     try:
-        session = await _ensure_session_exists(session_id)
-        if session:
-            # 1. Stop the task fully and await it (bounded -- see stop_session docstring)
-            await ml_inference_service.stop_session(session_id, timeout=3.0)
-            # 2. Release resources natively
-            if "analyzer" in session and session["analyzer"] is not None:
-                try:
-                    if hasattr(session["analyzer"], "model") and session["analyzer"].model is not None:
-                        session["analyzer"].model.predictor = None
-                except:
-                    pass
-                session["analyzer"] = None
-            # 3. Clear temp files
-            ml_inference_service.clear_session_files(session_id)
-            # 4. Remove session from memory
-            ml_inference_service.sessions.pop(session_id, None)
+        await ml_inference_service.clear_session(session_id, timeout=3.0)
         return {"status": "reset", "session_id": session_id}
     except HTTPException:
         raise
@@ -697,31 +684,7 @@ async def get_last_frame(session_id: str):
                 except Exception:
                     pass
 
-            # 2. Check anomaly_frames
-            if not frame_bytes:
-                anomaly_dir = os.path.join(session_dir, "anomaly_frames")
-                if os.path.exists(anomaly_dir):
-                    afiles = sorted(os.listdir(anomaly_dir))
-                    if afiles:
-                        try:
-                            with open(os.path.join(anomaly_dir, afiles[-1]), "rb") as f:
-                                frame_bytes = f.read()
-                        except Exception:
-                            pass
-
-            # 3. Check raw_frames
-            if not frame_bytes:
-                raw_frames_dir = os.path.join(session_dir, "raw_frames")
-                if os.path.exists(raw_frames_dir):
-                    frames = sorted(os.listdir(raw_frames_dir))
-                    if frames:
-                        try:
-                            with open(os.path.join(raw_frames_dir, frames[-1]), "rb") as f:
-                                frame_bytes = f.read()
-                        except Exception:
-                            pass
-
-            # 4. Check video files on disk or in Desktop archive
+            # 2. Check video files on disk or in Desktop archive
             if not frame_bytes:
                 potential_videos = []
                 if session:

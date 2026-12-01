@@ -19,20 +19,24 @@ export async function loadModelSteps(modelName: string): Promise<boolean> {
       const steps: ModelStepInfo[] = await res.json();
       if (Array.isArray(steps) && steps.length > 0) {
         useInferenceStore.getState().setStats({
-          active_model: modelName,
+          model: modelName,
+          state: 'IDLE',
+          status_color: null,
+          status_bar: null,
           steps: steps.map((s) => ({
             id: s.step,
             step: s.step,
             label: s.label,
             st: 'waiting' as const,
+            kind: 'waiting',
             status: 'waiting',
           })),
-          total_steps: steps.length,
+          steps_total: steps.length,
           sequence: [],
-          doing: null,
-          steps_done_count: 0,
-          steps_progress: 0,
+          order_done: [],
+          steps_done: 0,
           verdict: null,
+          anomalies: [],
         });
         return true;
       }
@@ -54,14 +58,17 @@ export async function selectAndLoadModel(
   if (!modelName) {
     useInferenceStore.getState().setActiveModel('');
     useInferenceStore.getState().setStats({
-      active_model: '',
+      model: '',
+      state: 'IDLE',
+      status_color: null,
+      status_bar: null,
       steps: [],
-      total_steps: 0,
+      steps_total: 0,
       sequence: [],
-      doing: null,
-      steps_done_count: 0,
-      steps_progress: 0,
+      order_done: [],
+      steps_done: 0,
       verdict: null,
+      anomalies: [],
     });
     return true;
   }
@@ -97,20 +104,24 @@ export async function selectAndLoadModel(
   if (isCameraMode) {
     if (loadedSteps && loadedSteps.length > 0) {
       useInferenceStore.getState().setStats({
-        active_model: resolvedName,
+        model: resolvedName,
+        state: 'IDLE',
+        status_color: null,
+        status_bar: null,
         steps: loadedSteps.map((s) => ({
           id: s.step,
           step: s.step,
           label: s.label,
           st: 'waiting' as const,
+          kind: 'waiting',
           status: 'waiting',
         })),
-        total_steps: loadedSteps.length,
+        steps_total: loadedSteps.length,
         sequence: [],
-        doing: null,
-        steps_done_count: 0,
-        steps_progress: 0,
+        order_done: [],
+        steps_done: 0,
         verdict: null,
+        anomalies: [],
       });
     } else {
       await loadModelSteps(resolvedName);
@@ -126,14 +137,17 @@ export async function selectAndLoadModel(
 
   // For video mode: keep steps empty until video is uploaded
   useInferenceStore.getState().setStats({
-    active_model: resolvedName,
+    model: resolvedName,
+    state: 'IDLE',
+    status_color: null,
+    status_bar: null,
     steps: [],
-    total_steps: 0,
+    steps_total: 0,
     sequence: [],
-    doing: null,
-    steps_done_count: 0,
-    steps_progress: 0,
+    order_done: [],
+    steps_done: 0,
     verdict: null,
+    anomalies: [],
   });
 
   showToast(
@@ -162,6 +176,14 @@ export async function fetchAvailableModels(): Promise<any[]> {
       const data = await res.json();
       if (Array.isArray(data)) {
         useInferenceStore.getState().setAvailableModels(data);
+        if (!useInferenceStore.getState().activeModel) {
+          const defaultModel =
+            data.find((m: any) => m?.active && !m?.error && m?.name) ||
+            data.find((m: any) => !m?.error && m?.name);
+          if (defaultModel?.name) {
+            useInferenceStore.getState().setActiveModel(String(defaultModel.name));
+          }
+        }
         return data;
       }
     }

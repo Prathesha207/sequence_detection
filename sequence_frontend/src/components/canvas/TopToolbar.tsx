@@ -1,5 +1,5 @@
 import React from 'react';
-import { Hand, ShieldAlert, CheckCircle2, Layers, Minimize2, Expand, Eye, EyeOff } from 'lucide-react';
+import { ShieldAlert, AlertTriangle, CheckCircle2, Minimize2, Expand } from 'lucide-react';
 import type { AnomalyStatus } from '../../types';
 
 
@@ -54,20 +54,19 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       <div className="pointer-events-auto flex items-center gap-2 min-w-0 shrink-0">
         {showInferenceStatus ? (
           <div className="flex items-center h-7 sm:h-8 px-2.5 sm:px-3 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border border-[var(--border-color)] shadow-xs shrink-0 select-none">
-            {anomalyStatus.message === 'WARMING' ? (
-              <div className="flex items-center gap-1.5 text-amber-500 font-bold text-xs sm:text-sm animate-pulse">
-                <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0 shadow-[0_0_6px_rgba(245,158,11,0.6)]" />
-                <span>WARMING</span>
-              </div>
-            ) : anomalyStatus.message === 'HAND DETECTED' ? (
-              <div className="flex items-center gap-1.5 text-amber-500 font-bold text-xs sm:text-sm animate-pulse">
-                <Hand className="w-3.5 h-3.5 shrink-0" />
-                <span>HAND</span>
-              </div>
-            ) : anomalyStatus.isAnomaly ? (
-              <div className="flex items-center gap-1.5 text-[var(--status-anomaly-text)] font-bold text-xs sm:text-sm animate-pulse">
+            {anomalyStatus.isAnomaly ? (
+              <div
+                className="flex items-center gap-1.5 text-[var(--status-anomaly-text)] font-bold text-xs sm:text-sm animate-pulse"
+              >
                 <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                <span>ANOMALY</span>
+                <span>{anomalyStatus.verdict || anomalyStatus.mlStatus || anomalyStatus.message || 'ANOMALY'}</span>
+              </div>
+            ) : (anomalyStatus.type === 'DEVIATION' || anomalyStatus.verdict === 'UNCERTAIN') ? (
+              <div
+                className="flex items-center gap-1.5 text-amber-500 dark:text-amber-400 font-bold text-xs sm:text-sm"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>{anomalyStatus.verdict || anomalyStatus.mlStatus || anomalyStatus.message}</span>
               </div>
             ) : anomalyStatus.message === 'STANDBY' || anomalyStatus.message === 'READY' || anomalyStatus.message === 'NO CAMERA' ? (
               <div className="flex items-center gap-1.5 text-[var(--text-secondary)] font-bold text-xs sm:text-sm">
@@ -75,9 +74,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 <span>{anomalyStatus.message}</span>
               </div>
             ) : (
-              <div className="flex items-center gap-1.5 text-emerald-500 dark:text-emerald-400 font-bold text-xs sm:text-sm">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />
-                <span>NORMAL</span>
+              <div
+                className="flex items-center gap-1.5 text-emerald-500 dark:text-emerald-400 font-bold text-xs sm:text-sm"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{anomalyStatus.verdict || anomalyStatus.mlStatus || anomalyStatus.message || 'INSPECTING'}</span>
               </div>
             )}
           </div>

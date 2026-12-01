@@ -1,12 +1,18 @@
 # ==============================================================================
-# Sequence Detection - Backend & ML Dependencies
-# Only direct runtime, camera, video, ML (traycount), and packaging
-# dependencies actually used by Sequence Detection.
+# Sequence Detection - Backend & ML Dependencies (sop_sequence 1.0.9)
+# Unified runtime, camera, video, ML (sop_sequence), and packaging dependencies
+# required by Sequence Detection (including ml/version_1.0.9/sop_sequence/requirements.txt).
 #
-# NOTE: torch and torchvision (CUDA builds) are installed FIRST by the setup /
+# NOTE 1: torch and torchvision (CUDA builds) are installed FIRST by the setup /
 # build scripts (setup_windows.ps1, setup_linux.sh, build_windows_desktop.ps1,
 # build_linux_desktop.sh) from the matching PyTorch CUDA wheel index
-# (e.g. torch==2.15.0 torchvision==0.29.2 from https://download.pytorch.org/whl/cu132).
+# (e.g. torch>=2.14.0 torchvision>=0.29.0 / torch==2.15.0 torchvision==0.29.2
+# from https://download.pytorch.org/whl/cu132).
+#
+# NOTE 2: mediapipe is installed separately with `--no-deps` by setup/build
+# scripts so pip never overwrites/replaces opencv-python with opencv-contrib.
+# Manual install equivalent:
+#   pip install --no-deps mediapipe==1.2.3 absl-py flatbuffers
 # ==============================================================================
 
 # --- Core Web API & Server ---
@@ -28,11 +34,10 @@ alembic>=1.13.0
 depthai>=3.5.0
 av>=14.0.0
 imageio-ffmpeg>=0.6.0
-Pillow>=10.0.0
+Pillow>=12.2.0
 
-# --- ML Inference (TrayCount 1.0.0 tested versions) ---
+# --- ML Inference & Training (sop_sequence 1.0.9 tested versions) ---
 ultralytics==8.4.192
-mediapipe==1.2.0
 timm==1.0.30
 safetensors==0.8.0
 huggingface_hub==2.3.0
@@ -40,6 +45,10 @@ opencv-python==5.0.0.93
 numpy==2.5.4
 scipy==1.18.1
 PyYAML==6.0.3
+openpyxl>=3.1.5
+absl-py>=2.1.0
+flatbuffers>=24.0.0
+nvidia-ml-py>=12.0.0
 
 # --- Desktop Packaging ---
 pyinstaller>=6.5.0

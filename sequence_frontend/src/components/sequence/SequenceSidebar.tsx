@@ -47,7 +47,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
   const [confirmDeleteModel, setConfirmDeleteModel] = useState<string | null>(null);
   const [deletingModel, setDeletingModel] = useState<string | null>(null);
 
-  const framesCount = Number(stats.frames_processed || metrics?.framesProcessed || 0);
+  const framesCount = Number((typeof stats.frame === 'number' ? stats.frame : 0) || metrics?.framesProcessed || 0);
 
   // Inference / inspection activity check:
   // For video: active if video has been loaded or processed
@@ -56,125 +56,141 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
     hasActiveVideo ||
     stats.session_id ||
     framesCount > 0 ||
-    stats.status === 'RUNNING' ||
+    stats.verdict != null ||
+    stats.final ||
     stats.status === 'processing' ||
-    stats.status === 'completed'
+    stats.status === 'completed' ||
+    stats.session_status === 'processing' ||
+    stats.session_status === 'completed'
   );
 
   const isCameraInferenceActive = Boolean(
     isRunning ||
     framesCount > 0 ||
-    stats.status === 'RUNNING' ||
-    stats.status === 'processing'
+    stats.verdict != null ||
+    stats.final ||
+    stats.status === 'processing' ||
+    stats.state === 'INSPECTING' ||
+    stats.state === 'STEP IN PROGRESS' ||
+    stats.state === 'OUT OF ORDER'
   );
 
   const isInspectionActive = isCameraSource ? isCameraInferenceActive : isVideoLoaded;
 
-  const rawSteps = stats.steps || [];
-  const sequence: number[] = Array.isArray(stats.sequence) ? stats.sequence : [];
-  const doing = stats.doing;
-  const pendingMap: Record<string, number> = (stats.pending && typeof stats.pending === 'object') ? stats.pending : {};
-  const warningsMap: Record<string, string> = (stats.warnings && typeof stats.warnings === 'object') ? stats.warnings : {};
-  const takenList: number[] = Array.isArray(stats.taken) ? stats.taken.map(Number) : [];
-  const isAnomaly = stats.is_anomaly_frame === true || stats.status === 'ANOMALY';
-  const isOrderWarning = stats.is_order_warning === true || stats.status === 'ORDER_WARNING' || Object.keys(warningsMap).length > 0;
-  const verdict = stats.verdict;
+  const rawSteps = Array.isArray(stats.steps) ? stats.steps : [];
+  const mlSeq = Array.isArray(stats.sequence) ? stats.sequence : [];
+  const statusBar = stats.status_bar;
+  const orderDone: number[] = Array.isArray(stats.order_done)
+    ? stats.order_done.map(Number)
+    : Array.isArray(statusBar?.order_done)
+      ? statusBar.order_done.map(Number)
+      : mlSeq.every((x: any) => typeof x === 'number')
+        ? mlSeq.map(Number)
+        : [];
+  const verdict = stats.verdict ?? null;
+  const mlStatus = String(statusBar?.status || stats.state || stats.status || '');
+  const anomalies: string[] = Array.isArray(stats.anomalies) ? stats.anomalies : [];
+  const isAnomaly =
+    mlStatus === 'OUT OF ORDER' ||
+    mlStatus === 'ANOMALY' ||
+    verdict === 'ANOMALY';
+  const isOrderWarning = Boolean(
+    (stats.warnings && Object.keys(stats.warnings).length > 0) ||
+    mlSeq.some((s: any) => typeof s === 'object' && s.kind === 'warning')
+  );
 
   const modelName = isInspectionActive
-    ? (stats.active_model || stats.model_name || activeModel || (rawSteps.length > 0 ? 'Active SOP Model' : ''))
+    ? (stats.model || statusBar?.model || activeModel || '')
     : (activeModel || '');
 
-  // Map StepTracker lifecycle cleanly (done / confirming / warning / doing / taken_back / missing / waiting)
+  // Render ML 1.0.7 step state verbatim
   const stepsToRender = useMemo(() => {
     if ((!modelName && !isInspectionActive) || rawSteps.length === 0) return [];
 
+    const byStep = new Map<number, any>();
+    for (const item of mlSeq) {
+      if (item && typeof item === 'object' && item.step != null) {
+        const sid = Number(item.step);
+        if (!byStep.has(sid)) byStep.set(sid, item);
+      }
+    }
+
     return rawSteps.map((s: any, idx: number) => {
-      const stepId = Number(s.step || s.id || idx + 1);
-      const label = String(s.label || s.action_query || s.text || `Step ${stepId}`);
-      const rawStatus = String(s.status || s.st || '').toLowerCase();
+      const stepId = Number(s.step ?? s.id ?? idx + 1);
+      const seqItem = byStep.get(stepId);
+      const src = seqItem ? { ...s, ...seqItem } : s;
+      const label = String(src.label || src.action_query || src.text || '');
+      const rawKind = String(src.kind || src.status || src.st || 'waiting').trim();
+      const low = rawKind.toLowerCase();
 
-      const posInSeq = sequence.indexOf(stepId);
-      const isDoneInSeq = posInSeq !== -1;
-      const expectedIndex = stepId - 1;
-      const pendingAt = pendingMap[String(stepId)];
-      const warningNote = warningsMap[String(stepId)];
-      const isInDoing =
-        doing === stepId ||
-        (Array.isArray(doing) && doing.map(Number).includes(stepId)) ||
-        rawStatus === 'doing';
-      const isTaken = Boolean(s.taken) || takenList.includes(stepId);
-
-      let st: 'done' | 'confirming' | 'warning' | 'doing' | 'ooo' | 'taken_back' | 'missing' | 'waiting' = 'waiting';
-      let note = s.note || '';
-
-      if (rawStatus === 'ooo' || rawStatus === 'out_of_order' || (isDoneInSeq && posInSeq !== expectedIndex && rawStatus !== 'taken_back')) {
-        st = 'ooo';
-        if (!note) {
-          note = isDoneInSeq && posInSeq < expectedIndex
-            ? 'Done before an earlier step'
-            : 'Done out of sequence order';
-        }
-      } else if (rawStatus === 'done' || isDoneInSeq) {
+      let st: 'done' | 'confirming' | 'warning' | 'doing' | 'taken' | 'ooo' | 'undone' | 'missing' | 'uncertain' | 'waiting' = 'waiting';
+      if (low === 'ok' || low === 'done') {
         st = 'done';
-      } else if (rawStatus === 'confirming' || pendingAt != null) {
+      } else if (low === 'out of order' || low === 'out_of_order') {
+        st = 'ooo';
+      } else if (low === 'confirming') {
         st = 'confirming';
-      } else if (rawStatus === 'warning' || Boolean(warningNote)) {
+      } else if (low === 'warning') {
         st = 'warning';
-        if (!note && warningNote) note = warningNote;
-      } else if (isInDoing) {
+      } else if (low === 'taken') {
+        st = 'taken';
+      } else if (low === 'doing') {
         st = 'doing';
-      } else if (rawStatus === 'taken_back') {
-        st = 'taken_back';
-        if (!note) note = 'Removed / taken back before completion';
-      } else if (rawStatus === 'missing') {
+      } else if (low === 'removed' || low === 'undone') {
+        st = 'undone';
+      } else if (low === 'missing') {
         st = 'missing';
+      } else if (low === 'uncertain') {
+        st = 'uncertain';
       }
 
-      // Detection confidence and timing (only report real ML numbers)
-      const atSeconds = s.t != null
-        ? s.t
-        : (pendingAt != null ? pendingAt : (s.done_at_frame ? s.done_at_frame / 30 : s.at));
-      const tookSeconds = s.took != null ? s.took : (s.duration != null ? s.duration : null);
-      const confidence = typeof s.detected === 'number'
-        ? s.detected
-        : typeof s.confidence === 'number'
-          ? Math.round(s.confidence * 100)
+      const atSeconds = src.t ?? src.done_s ?? null;
+      const tookSeconds = src.took ?? src.duration_s ?? null;
+      const detectedPct = typeof src.detected === 'number'
+        ? src.detected
+        : typeof src.detected_pct === 'number'
+          ? src.detected_pct
           : null;
+      const note = String(src.note || src.evidence || '');
 
       return {
         id: stepId,
         label,
+        rawKind,
         st,
-        taken: isTaken,
-        at: atSeconds,
-        took: tookSeconds,
-        det: confidence,
+        inOrder: typeof src.in_order === 'boolean' ? src.in_order : null,
+        at: atSeconds != null ? Number(atSeconds) : null,
+        took: tookSeconds != null ? Number(tookSeconds) : null,
+        det: detectedPct,
         note,
+        color: src.color ? String(src.color) : undefined,
       };
     });
-  }, [modelName, rawSteps, sequence, doing, pendingMap, warningsMap, takenList]);
+  }, [modelName, isInspectionActive, rawSteps, mlSeq]);
 
-  const totalSteps = stats.total_steps || stepsToRender.length || 0;
-  const trainedOrder = Array.from({ length: totalSteps }, (_, i) => i + 1);
+  const totalSteps = Number(statusBar?.steps_total ?? stats.steps_total ?? stepsToRender.length ?? 0);
+  const trainedOrder = stepsToRender.map((s) => s.id);
 
   // Video frames and telemetry
   const totalFrames = Number(stats.total_frames || 0);
   const rawProgress = Number(stats.progress || 0);
 
-  // Compute done count from sequence (tr.shown)
-  const doneCount = sequence.length > 0
-    ? sequence.length
-    : stepsToRender.filter((s) => s.st === 'done' || s.st === 'ooo').length;
+  const doneCount = Number(
+    statusBar?.steps_done ??
+    stats.steps_done ??
+    orderDone.length ??
+    0
+  );
   const stepPercent = totalSteps > 0 ? Math.min(100, Math.round((doneCount / totalSteps) * 100)) : 0;
 
-  // Live & verdict flags aligned with infer.py live_state()
+  // Live & verdict flags directly from ML
   const outOfOrderSteps = stepsToRender.filter((s) => s.st === 'ooo');
   const warningSteps = stepsToRender.filter((s) => s.st === 'warning');
   const hasAnomaly = verdict === 'ANOMALY' || (verdict !== 'NORMAL' && (isAnomaly || outOfOrderSteps.length > 0));
   const hasProvisionalWarning = !hasAnomaly && (isOrderWarning || warningSteps.length > 0);
-  const isFinished = stats.status === 'completed' || Boolean(stats.final) || verdict !== null || (doneCount === totalSteps && totalSteps > 0);
+  const isFinished = stats.status === 'completed' || Boolean(stats.final) || verdict !== null;
 
-  // Total video playback / inference progress (never frozen at 0% during video playback)
+  // Total video playback / inference progress
   const videoProgress = isFinished
     ? 100
     : totalFrames > 0
@@ -183,8 +199,8 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
   const activeBarPercent = isCameraSource ? (isFinished ? 100 : stepPercent) : Math.max(stepPercent, videoProgress);
 
   const displayFps = Number(stats.fps || metrics?.fps || 0);
-  const rawLatency = stats.latency_ms || metrics?.inferenceTimeMs;
-  const displayLatency = Math.round(Number(rawLatency) || (displayFps > 0 ? 1000 / displayFps : 32));
+  const rawLatency = stats.frame_ms ?? metrics?.inferenceTimeMs;
+  const displayLatency = rawLatency != null && Number.isFinite(Number(rawLatency)) ? Math.round(Number(rawLatency)) : 0;
 
   const isConnected = Boolean(isCameraConnected);
 
@@ -456,19 +472,19 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 min-w-0">
             <h2 className="text-base font-extrabold tracking-tight">Sequence</h2>
-            {stats.state && stats.state !== 'IDLE' && (
+            {mlStatus && mlStatus !== 'IDLE' && (
               <span
                 className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wider border shrink-0 ${
                   hasAnomaly
                     ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
-                    : hasProvisionalWarning
+                    : hasProvisionalWarning || mlStatus === 'STEP IN PROGRESS' || verdict === 'UNCERTAIN'
                       ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
-                      : String(stats.state).toUpperCase() === 'STEP IN PROGRESS'
-                        ? 'bg-[var(--accent-main)]/12 text-[var(--accent-main)] border-[var(--accent-main)]/30'
+                      : verdict === 'NORMAL'
+                        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
                         : 'bg-[var(--bg-card-subtle)] text-[var(--text-muted)] border-[var(--border-color)]'
                 }`}
               >
-                {String(stats.state)}
+                {verdict || mlStatus}
               </span>
             )}
           </div>
@@ -499,7 +515,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
       <div className="flex items-center justify-between px-2.5 py-1.5 bg-slate-50 dark:bg-slate-900/60 rounded-lg border border-[var(--border-color)] text-[11px] font-mono text-[var(--text-secondary)] mb-3 shrink-0">
         <div className="flex items-center gap-1">
           <span className="text-[var(--text-muted)]">FPS:</span>
-          <b className="text-[var(--accent-main)]">{displayFps > 0 ? displayFps.toFixed(1) : '30.0'}</b>
+          <b className="text-[var(--accent-main)]">{displayFps > 0 ? displayFps.toFixed(1) : '0.0'}</b>
         </div>
         <div className="flex items-center gap-1">
           <span className="text-[var(--text-muted)]">Latency:</span>
@@ -516,7 +532,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
         <section
           className={`mb-3 p-3 rounded-lg border text-xs shrink-0 ${hasAnomaly
             ? 'bg-rose-50 border-rose-200 text-rose-900 dark:bg-rose-950/40 dark:border-rose-900 dark:text-rose-200'
-            : hasProvisionalWarning
+            : hasProvisionalWarning || verdict === 'UNCERTAIN'
               ? 'bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-200'
               : 'bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-900 dark:text-emerald-200'
             }`}
@@ -525,30 +541,30 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
             {hasAnomaly ? (
               <>
                 <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                <span className="text-rose-700 dark:text-rose-300">Sequence Anomaly</span>
+                <span className="text-rose-700 dark:text-rose-300">{verdict || mlStatus || 'OUT OF ORDER'}</span>
               </>
-            ) : hasProvisionalWarning ? (
+            ) : hasProvisionalWarning || verdict === 'UNCERTAIN' ? (
               <>
                 <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                <span className="text-amber-700 dark:text-amber-300">Order Warning?</span>
+                <span className="text-amber-700 dark:text-amber-300">{verdict || mlStatus}</span>
               </>
             ) : (
               <>
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span className="text-emerald-700 dark:text-emerald-300">Normal</span>
+                <span className="text-emerald-700 dark:text-emerald-300">{verdict || mlStatus}</span>
               </>
             )}
           </div>
-          <p className="mt-1 text-[11px] leading-tight">
-            {hasAnomaly
-              ? 'The steps did not follow the trained sequence.'
-              : hasProvisionalWarning
-                ? 'Step started out of order — waiting to confirm or complete earlier steps.'
-                : 'The steps followed the trained sequence.'}
-          </p>
+          {anomalies.length > 0 && (
+            <ul className="mt-1 text-[11px] leading-tight space-y-0.5 list-disc list-inside">
+              {anomalies.map((a, i) => (
+                <li key={i}>{a}</li>
+              ))}
+            </ul>
+          )}
           <div className="mt-1.5 text-[10px] font-mono opacity-90">
-            Order done: {sequence.length > 0 ? sequence.join(' → ') : 'none'}
-            {stats.t != null && stats.t > 0 && ` · ${stats.t.toFixed(1)} s`}
+            Order done: {orderDone.length > 0 ? orderDone.join(' → ') : 'none'}
+            {(stats.seconds ?? stats.t) != null && Number(stats.seconds ?? stats.t) > 0 && ` · ${Number(stats.seconds ?? stats.t).toFixed(1)} s`}
             {framesCount > 0 && ` · ${framesCount} frames`}
           </div>
         </section>
@@ -559,10 +575,13 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
         {stepsToRender.map((s, idx) => {
           const isDone = s.st === 'done';
           const isOoo = s.st === 'ooo';
-          const isTakenBack = s.st === 'taken_back';
+          const isUndone = s.st === 'undone';
           const isWarning = s.st === 'warning';
+          const isUncertain = s.st === 'uncertain';
           const isConfirming = s.st === 'confirming';
+          const isTaken = s.st === 'taken';
           const isDoing = s.st === 'doing';
+          const isActive = isDoing || isTaken;
           const isMissing = s.st === 'missing';
           const isWaiting = s.st === 'waiting';
           const isLast = idx === stepsToRender.length - 1;
@@ -574,11 +593,11 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
               {/* Vertical Connecting Line */}
               {!isLast && (
                 <div
-                  className={`absolute left-[11px] top-[24px] bottom-0 w-[2px] transition-colors ${isDone && (nextSt === 'done' || nextSt === 'doing' || nextSt === 'confirming')
+                  className={`absolute left-[11px] top-[24px] bottom-0 w-[2px] transition-colors ${isDone && (nextSt === 'done' || nextSt === 'doing' || nextSt === 'taken' || nextSt === 'confirming')
                     ? 'bg-emerald-500'
-                    : (nextSt === 'ooo' || nextSt === 'taken_back')
+                    : (nextSt === 'ooo' || nextSt === 'undone')
                       ? 'bg-rose-500'
-                      : (nextSt === 'warning')
+                      : (nextSt === 'warning' || nextSt === 'uncertain')
                         ? 'bg-amber-500'
                         : 'bg-slate-200 dark:bg-slate-700'
                     }`}
@@ -587,26 +606,29 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
 
               {/* Step Node Icon */}
               <div
+                style={s.color ? { borderColor: s.color } : undefined}
                 className={`relative z-10 flex-none w-6 h-6 rounded-full border-2 flex items-center justify-center font-bold text-xs transition-all ${isDone
                   ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
-                  : (isOoo || isTakenBack)
+                  : (isOoo || isUndone)
                     ? 'bg-rose-600 border-rose-600 text-white shadow-xs animate-pulse'
-                    : isWarning
+                    : (isWarning || isUncertain)
                       ? 'bg-amber-500 border-amber-500 text-white shadow-xs'
                       : isConfirming
                         ? 'border-2 border-[var(--accent-main)] bg-[var(--accent-main)]/10 text-[var(--accent-main)]'
-                        : isDoing
+                        : isActive
                           ? 'border-2 border-amber-500 bg-[var(--bg-card)] text-amber-500'
                           : 'bg-[var(--bg-card)] border-slate-300 dark:border-slate-700 text-slate-400'
                   }`}
               >
                 {isDone ? (
                   <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-                ) : (isOoo || isTakenBack || isWarning) ? (
+                ) : (isOoo || isUndone || isWarning) ? (
                   <span className="font-extrabold text-[11px]">!</span>
+                ) : isUncertain ? (
+                  <span className="font-extrabold text-[11px]">?</span>
                 ) : isConfirming ? (
                   <Loader2 className="w-3 h-3 animate-spin" />
-                ) : isDoing ? (
+                ) : isActive ? (
                   <div className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping" />
                 ) : isMissing ? (
                   <span className="text-[10px]">-</span>
@@ -617,51 +639,63 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
 
               {/* Step Details */}
               <div className="flex-1 min-w-0 pt-0.5">
-                <b className={`block text-xs font-bold leading-tight ${isConfirming ? 'text-[var(--accent-main)]' : (isDoing || isWarning) ? 'text-amber-600 dark:text-amber-400' : isMissing ? 'text-[var(--text-muted)]' : ''}`}>
+                <b className={`block text-xs font-bold leading-tight ${isConfirming ? 'text-[var(--accent-main)]' : (isActive || isWarning || isUncertain) ? 'text-amber-600 dark:text-amber-400' : isMissing ? 'text-[var(--text-muted)]' : ''}`}>
                   {s.label}
                 </b>
                 <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex flex-wrap items-center gap-1">
                   {isDone && (
                     <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                      Done{s.at != null ? ` at ${formatSeconds(s.at)}` : ''}
-                      {s.took != null ? ` · took ${formatSeconds(s.took)}` : ''}
-                      {s.det != null ? ` · detected ${s.det}%` : ''}
+                      {s.rawKind.replace(/_/g, ' ')}
+                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                      {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
+                      {s.det != null ? ` · ${s.det}%` : ''}
                     </span>
                   )}
                   {isConfirming && (
                     <span className="text-[var(--accent-main)] font-bold flex items-center gap-1">
                       <Clock className="w-3 h-3" />
-                      Confirming{s.at != null ? ` (${formatSeconds(s.at)})` : '...'}
+                      {s.rawKind.replace(/_/g, ' ')}{s.at != null ? ` (${formatSeconds(s.at)})` : ''}
                     </span>
                   )}
-                  {isDoing && (
+                  {isActive && (
                     <span className="text-amber-600 dark:text-amber-400 font-bold flex items-center gap-1">
-                      <Clock className="w-3 h-3" /> {s.taken ? 'Taken · In progress' : 'In progress'}
+                      <Clock className="w-3 h-3" /> {s.rawKind.replace(/_/g, ' ')}{s.at != null ? ` (${formatSeconds(s.at)})` : ''}
                     </span>
                   )}
-                  {isWarning && (
+                  {(isWarning || isUncertain) && (
                     <span className="text-amber-600 dark:text-amber-400 font-bold">
-                      Taken out of order?
+                      {s.rawKind.replace(/_/g, ' ')}
+                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                      {s.det != null ? ` · ${s.det}%` : ''}
                     </span>
                   )}
                   {isOoo && (
                     <span className="text-rose-600 dark:text-rose-400 font-semibold">
-                      Done out of order
-                      {s.at != null ? ` at ${formatSeconds(s.at)}` : ''}
-                      {s.took != null ? ` · took ${formatSeconds(s.took)}` : ''}
-                      {s.det != null ? ` · detected ${s.det}%` : ''}
+                      {s.rawKind.replace(/_/g, ' ')}
+                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                      {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
+                      {s.det != null ? ` · ${s.det}%` : ''}
                     </span>
                   )}
-                  {isTakenBack && (
+                  {isUndone && (
                     <span className="text-rose-600 dark:text-rose-400 font-semibold">
-                      Taken back / undone
+                      {s.rawKind.replace(/_/g, ' ')}
+                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                      {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
+                      {s.det != null ? ` · ${s.det}%` : ''}
                     </span>
                   )}
-                  {isMissing && <span>Not completed</span>}
-                  {isWaiting && <span>Waiting</span>}
+                  {isMissing && (
+                    <span>
+                      {s.rawKind.replace(/_/g, ' ')}
+                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                      {s.det != null ? ` · ${s.det}%` : ''}
+                    </span>
+                  )}
+                  {isWaiting && <span>{s.rawKind.replace(/_/g, ' ')}</span>}
                 </div>
                 {s.note && (
-                  <span className={`block text-[11px] font-bold mt-0.5 ${isWarning ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                  <span className={`block text-[11px] font-bold mt-0.5 ${isWarning || isUncertain ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}`}>
                     {s.note}
                   </span>
                 )}
@@ -696,13 +730,14 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
         <div className="flex items-center gap-2.5 text-xs">
           <span className="w-12 text-[var(--text-muted)] font-semibold text-[11px]">Done</span>
           <div className="flex gap-1.5 flex-wrap">
-            {sequence.length > 0 ? (
-              sequence.map((stepNum, idx) => {
-                const isMatching = trainedOrder[idx] === stepNum;
+            {orderDone.length > 0 ? (
+              orderDone.map((stepNum, idx) => {
+                const stEntry = stepsToRender.find((s) => s.id === stepNum);
+                const isOk = stEntry ? (stEntry.inOrder !== false && stEntry.st === 'done') : false;
                 return (
                   <span
                     key={idx}
-                    className={`w-6 h-6 rounded-md flex items-center justify-center font-bold text-[11px] border ${isMatching
+                    className={`w-6 h-6 rounded-md flex items-center justify-center font-bold text-[11px] border ${isOk
                       ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
                       : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border-rose-300 dark:border-rose-800 animate-pulse'
                       }`}

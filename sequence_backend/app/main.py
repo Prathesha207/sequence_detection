@@ -126,16 +126,26 @@ _backend_ready = False
 
 def _preload_model_background():
     """Runs in a daemon thread at startup: preloads SOP sequence inference models
-    onto the GPU so live camera and video inference are instant on first run.
-    Sets _backend_ready=True when done so /health flips to 'ready'."""
+    onto the GPU and verifies object detection setup. Sets _backend_ready=True when done."""
     global _backend_ready
     try:
-        from app.ml import sequence_inference as seqinf
-        logger.info("[STARTUP] Preloading SOP Sequence ML models onto GPU...")
-        info = seqinf.preload()
-        logger.info(f"[STARTUP] Sequence models ready on GPU — active model: {info.get('model')}")
-    except Exception as e:
-        logger.warning(f"[STARTUP] Model preload deferred or encountered issue: {e}")
+        try:
+            from app.ml import sequence_inference as seqinf
+            logger.info("[STARTUP] Preloading SOP Sequence ML models onto GPU...")
+            info = seqinf.preload()
+            logger.info(f"[STARTUP] Sequence models ready on GPU — active model: {info.get('model')}")
+        except Exception as e:
+            logger.warning(f"[STARTUP] Model preload deferred or encountered issue: {e}")
+
+        try:
+            from app.services.training_service import training_service
+            det_setup = training_service.check_detection_setup(refresh=True)
+            if det_setup.get("ok"):
+                logger.info(f"[STARTUP] Detection setup ready: {det_setup.get('message')}")
+            else:
+                logger.warning(f"[STARTUP] Detection setup not ready: {det_setup.get('message')}")
+        except Exception as e:
+            logger.warning(f"[STARTUP] Detection setup check failed: {e}")
     finally:
         _backend_ready = True
         logger.info("[STARTUP] Backend ready.")

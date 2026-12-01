@@ -1,0 +1,33 @@
+# environment_wevisone.yml - the WeVisOne-VL environment (the PRIMARY detector of "Detect objects")
+# Separate from the detection environment: WeVisOne-VL needs transformers 5.12, the detection code 4.57.
+#   conda env create -f environment_wevisone.yml
+# then the WeVisOne-VL code itself, WITHOUT its own pinned dependencies (they pin matplotlib==3.11.0, which fails
+# on Windows - everything it needs is already below; setup_detection.bat does it):
+#   conda activate sop_wevisone
+#   pip install --no-deps "git+https://github.com/Tencent/WeVisOne-VL.git"
+# Its python.exe goes into config.json -> "detection": {"wevisone_python": ...}
+# The model tencent/WeVisOne-VL-2B (~4.6 GB) downloads from Hugging Face on the first detection.
+name: sop_wevisone
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - git
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.11.0+cu128
+      - torchvision==0.26.0+cu128
+      - transformers==5.12.1
+      - tokenizers==0.22.2
+      - safetensors==0.8.0
+      - accelerate==1.15.0
+      - qwen-vl-utils==0.0.14
+      - huggingface-hub==1.33.0
+      - numpy==2.2.6
+      - scipy==1.15.3
+      - pillow==12.3.0
+      - matplotlib==3.10.9
+      - av==17.1.0
+      - pycocotools==2.0.11
+      - supervision==0.32.3

@@ -1,13 +1,13 @@
 import { DetectionBox, SOPStep } from '../types';
 
 export const resetBBoxCache = () => {
-  // No-op for SOP sequence
+  // No-op: ML 1.0.7 outputs frame-accurate detections directly.
 };
 
 /**
- * Normalizes raw YOLO / ML detections into 0-100% bounding box entities for canvas overlay
+ * Normalizes sop_sequence 1.0.7 detections into 0-100% canvas overlay coordinates.
  */
-export const mapDetections = (data: any, vw: number, vh: number, _fallbackExpected?: any): DetectionBox[] => {
+export const mapDetections = (data: any, vw: number, vh: number): DetectionBox[] => {
   if (!data || !Array.isArray(data.detections)) {
     return [];
   }
@@ -17,35 +17,29 @@ export const mapDetections = (data: any, vw: number, vh: number, _fallbackExpect
   const boxes: DetectionBox[] = [];
 
   data.detections.forEach((d: any, idx: number) => {
-    const rawBox = d.bbox || d.box;
+    const rawBox = d.box || d.bbox;
     if (!Array.isArray(rawBox) || rawBox.length !== 4) return;
 
-    const x1 = rawBox[0];
-    const y1 = rawBox[1];
-    const x2 = rawBox[2];
-    const y2 = rawBox[3];
-
+    const [x1, y1, x2, y2] = rawBox;
     const px = (x1 / width) * 100;
     const py = (y1 / height) * 100;
     const pw = ((x2 - x1) / width) * 100;
     const ph = ((y2 - y1) / height) * 100;
 
-    const rawLabel = d.name || d.class_name || d.species || d.label;
-    const label = rawLabel ? String(rawLabel).replace(/_/g, ' ') : `obj-${idx + 1}`;
-    const conf = typeof d.confidence === 'number' ? d.confidence : typeof d.conf === 'number' ? d.conf : 0.9;
-    const isAnomaly = d.isAnomaly === true || d.anomaly === true;
+    const rawLabel = d.name ?? d.label ?? '';
+    const label = rawLabel ? String(rawLabel).replace(/_/g, ' ') : '';
+    const conf = typeof d.conf === 'number' ? d.conf : typeof d.confidence === 'number' ? d.confidence : 0;
 
     boxes.push({
       id: d.id !== undefined && d.id !== null ? String(d.id) : `det-${idx}`,
       species: label,
       confidence: conf,
-      isAnomaly,
+      isAnomaly: d.isAnomaly === true,
       x: Math.max(0, Math.min(100, px)),
       y: Math.max(0, Math.min(100, py)),
       width: Math.max(0, Math.min(100, pw)),
       height: Math.max(0, Math.min(100, ph)),
       bbox: [x1, y1, x2, y2],
-      handDetected: label.toLowerCase() === 'hand',
     });
   });
 
@@ -53,7 +47,7 @@ export const mapDetections = (data: any, vw: number, vh: number, _fallbackExpect
 };
 
 /**
- * Translates raw backend ML dictionary into frontend-friendly SOPStep array and telemetry.
+ * Maps ML 1.0.7 step status/kind verbatim without legacy status aliases.
  */
 export const mapBackendResultToSOPSteps = (data: any): {
   steps: SOPStep[];
@@ -63,14 +57,14 @@ export const mapBackendResultToSOPSteps = (data: any): {
   stepsDoneCount: number;
   stepsProgress: number;
   isAnomaly: boolean;
-  verdict: 'NORMAL' | 'ANOMALY' | null;
+  verdict: 'NORMAL' | 'ANOMALY' | 'UNCERTAIN' | null;
 } => {
   if (!data) {
     return {
       steps: [],
       sequence: [],
       doing: null,
-      totalSteps: 5,
+      totalSteps: 0,
       stepsDoneCount: 0,
       stepsProgress: 0,
       isAnomaly: false,
@@ -79,65 +73,80 @@ export const mapBackendResultToSOPSteps = (data: any): {
   }
 
   const rawSteps = Array.isArray(data.steps) ? data.steps : [];
-  const sequence: number[] = Array.isArray(data.sequence) ? data.sequence : [];
-  const doingArr: number[] = Array.isArray(data.doing)
-    ? data.doing.map(Number)
-    : data.doing != null
-      ? [Number(data.doing)]
+  const mlSeq = Array.isArray(data.sequence) ? data.sequence : [];
+  const orderDone: number[] = Array.isArray(data.order_done)
+    ? data.order_done.map(Number)
+    : mlSeq.every((x: any) => typeof x === 'number')
+      ? mlSeq.map(Number)
       : [];
-  const doing: number | null = doingArr.length > 0 ? doingArr[0] : null;
-  const isAnomaly = data.is_anomaly_frame === true || data.status === 'ANOMALY';
-  const verdict = data.verdict === 'NORMAL' || data.verdict === 'ANOMALY' ? data.verdict : null;
 
-  // Track the order in which steps were completed
+  const activeItem = mlSeq.find(
+    (s: any) => typeof s === 'object' && (s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning')
+  );
+  const doing: number | null = activeItem ? Number(activeItem.step) : null;
+  const mlStatus = String(data.status_bar?.status || data.state || data.status || '');
+  const isAnomaly = mlStatus === 'OUT OF ORDER' || data.verdict === 'ANOMALY';
+  const verdict =
+    data.verdict === 'NORMAL' || data.verdict === 'ANOMALY' || data.verdict === 'UNCERTAIN'
+      ? data.verdict
+      : null;
+
+  const normalizeStatus = (raw: string): SOPStep['st'] => {
+    const low = raw.trim().toLowerCase();
+    if (low === 'ok' || low === 'done') return 'done';
+    if (low === 'out of order' || low === 'out_of_order') return 'out_of_order';
+    if (low === 'removed' || low === 'undone') return 'undone';
+    if (low === 'missing') return 'missing';
+    if (low === 'confirming') return 'confirming';
+    if (low === 'taken') return 'taken';
+    if (low === 'doing') return 'doing';
+    if (low === 'warning') return 'warning';
+    if (low === 'uncertain') return 'UNCERTAIN';
+    return 'waiting';
+  };
+
   const steps: SOPStep[] = rawSteps.map((s: any, idx: number) => {
-    const stepId = Number(s.step || idx + 1);
-    const label = String(s.label || `Step ${stepId}`);
-    const rawStatus = String(s.status || '').toLowerCase();
-
-    const posInSeq = sequence.indexOf(stepId);
-    const isDoneInSeq = posInSeq !== -1;
-    const expectedIndex = stepId - 1;
-    const isDoing = doingArr.includes(stepId) || rawStatus === 'doing';
-
-    let st: SOPStep['st'] = 'waiting';
-    let note = '';
-
-    if (rawStatus === 'out_of_order' || rawStatus === 'ooo' || (isDoneInSeq && posInSeq !== expectedIndex)) {
-      st = 'ooo';
-      note = isDoneInSeq && posInSeq < expectedIndex ? 'Done before an earlier step' : 'Done after a later step';
-    } else if (rawStatus === 'taken_back') {
-      st = 'taken_back';
-      note = 'Action taken back / reverted';
-    } else if (rawStatus === 'done' || isDoneInSeq) {
-      st = 'done';
-    } else if (rawStatus === 'confirming') {
-      st = 'confirming';
-    } else if (rawStatus === 'warning') {
-      st = 'warning';
-    } else if (isDoing) {
-      st = 'doing';
-    }
+    const stepId = Number(s.step ?? s.id ?? idx + 1);
+    const rawKindOrStatus = String(s.kind || s.status || 'waiting');
+    const st = normalizeStatus(rawKindOrStatus);
+    const atVal = s.t ?? s.done_s ?? null;
+    const tookVal = s.took ?? s.duration_s ?? null;
+    const detVal = s.detected ?? s.detected_pct ?? null;
 
     return {
       id: stepId,
-      label,
+      step: stepId,
+      label: String(s.label ?? ''),
       st,
-      at: s.t != null ? Number(s.t) : (s.done_at_frame ? Number((s.done_at_frame / 30).toFixed(1)) : null),
-      took: s.took != null ? Number(s.took) : null,
-      det: typeof s.detected === 'number' ? s.detected : (s.confidence ? Math.round(s.confidence * 100) : null),
-      taken: Boolean(s.taken),
-      note: s.note || note,
+      kind: s.kind,
+      status: s.status,
+      at: atVal != null ? Number(atVal) : null,
+      t: s.t != null ? Number(s.t) : null,
+      took: tookVal != null ? Number(tookVal) : null,
+      start_s: s.start_s != null ? Number(s.start_s) : null,
+      done_s: s.done_s != null ? Number(s.done_s) : null,
+      duration_s: s.duration_s != null ? Number(s.duration_s) : null,
+      shown_at_s: s.shown_at_s != null ? Number(s.shown_at_s) : null,
+      found_after_s: typeof s.found_after_s === 'boolean' ? s.found_after_s : undefined,
+      det: typeof detVal === 'number' ? detVal : null,
+      detected: typeof s.detected === 'number' ? s.detected : null,
+      detected_pct: typeof s.detected_pct === 'number' ? s.detected_pct : null,
+      in_order: typeof s.in_order === 'boolean' ? s.in_order : null,
+      taken: s.kind === 'taken' || Boolean(s.taken),
+      note: String(s.note || s.evidence || ''),
+      evidence: s.evidence,
+      text: s.text,
+      color: s.color,
     };
   });
 
-  const totalSteps = Number(data.total_steps || steps.length || 5);
-  const stepsDoneCount = Number(data.steps_done_count || sequence.length);
-  const stepsProgress = Number(data.steps_progress || (stepsDoneCount / totalSteps) * 100);
+  const totalSteps = Number(data.steps_total ?? steps.length ?? 0);
+  const stepsDoneCount = Number(data.steps_done ?? orderDone.length);
+  const stepsProgress = totalSteps > 0 ? Math.round((stepsDoneCount / totalSteps) * 100) : 0;
 
   return {
     steps,
-    sequence,
+    sequence: orderDone,
     doing,
     totalSteps,
     stepsDoneCount,

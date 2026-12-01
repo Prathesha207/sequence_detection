@@ -1,0 +1,12 @@
+{
+ "video": "C:\\Users\\sonar\\Downloads\\Assembling_box_top_angle_noraml.mp4",
+ "finish_s": 1.0,
+ "steps": {
+  "5": {
+   "margin": 0.3716,
+   "spread": 0.0057,
+   "during_minus_post": -0.388,
+   "checked": true
+  }
+ }
+}

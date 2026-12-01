@@ -625,7 +625,7 @@ async def inference_ws(websocket: WebSocket, session_id: str):
                 def _encode():
                     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
                     return "data:image/jpeg;base64," + base64.b64encode(buf).decode()
-                ws_result["frame"] = await loop.run_in_executor(None, _encode)
+                ws_result["frame_image"] = await loop.run_in_executor(None, _encode)
 
             await websocket.send_json(ws_result)
 

@@ -1,0 +1,9 @@
+{
+ "detection": {
+  "python": "C:/apps/sop_detection/env_detection/python.exe",
+  "root": "C:/apps/sop_detection/detection_code",
+  "wevisone_python": "C:/apps/sop_detection/env_wevisone/python.exe",
+  "wedetect_root": "C:/apps/sop_detection/WeDetect",
+  "sam2_checkpoint": "C:/apps/sop_detection/checkpoints/sam2.1_hiera_large.pt"
+ }
+}

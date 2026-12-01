@@ -201,7 +201,7 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
     );
   }
 
-  const isVideoSource = sourceType === 'uploaded-video' || sourceType === 'sample-pond';
+  const isVideoSource = sourceType === 'uploaded-video';
   const isCameraSource = sourceType === 'oak-camera' || sourceType === 'webcam';
   const showCardBg =
     isVideoSource ||

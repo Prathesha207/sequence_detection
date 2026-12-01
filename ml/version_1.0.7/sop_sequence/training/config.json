@@ -1,0 +1,16 @@
+{
+  "fps": 30.0,
+  "kind": "TCN",
+  "detection": {
+    "python": "C:/Users/sonar/miniconda3/envs/groundedsam/python.exe",
+    "root": "C:/Users/sonar/Desktop/OpenVocab_SOP_Monitor",
+    "primary": "wevisone_2b",
+    "fallback": "wedetect_l",
+    "fps": 5.0,
+    "every": 10,
+    "base_model": "yolov8s",
+    "epochs": 100,
+    "imgsz": 960,
+    "min_test_map50": 0.5
+  }
+}

@@ -62,7 +62,7 @@ if command -v nvidia-smi >/dev/null 2>&1; then
           TORCH_OK=1
         fi
       else
-        # Try TrayCount tested CUDA 13.2 build first, then fallback to compatible CUDA indices
+        # Try SOP Sequence tested CUDA builds first, then fallback to compatible CUDA indices
         for ENTRY in \
           "https://download.pytorch.org/whl/cu132|torch==2.15.0 torchvision==0.29.2" \
           "https://download.pytorch.org/whl/cu130|torch torchvision" \
@@ -94,30 +94,34 @@ if command -v nvidia-smi >/dev/null 2>&1; then
     fi
   fi
 else
-  echo "No NVIDIA GPU detected; installing CPU PyTorch (note: TrayCount inference requires a CUDA GPU)."
+  echo "No NVIDIA GPU detected; installing CPU PyTorch (note: SOP Sequence inference recommends a CUDA GPU)."
   python -m pip install --prefer-binary torch torchvision
 fi
 
-# 2. Install backend + TrayCount ML dependencies
+# 2. Install backend + SOP Sequence ML dependencies
 python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
+python -m pip install --prefer-binary --no-deps mediapipe==1.2.3 \
+  || python -m pip install --prefer-binary --no-deps mediapipe==1.2.0 \
+  || python -m pip install --prefer-binary --no-deps mediapipe
 
-# 3. Install bundled TrayCount wheel
-TRAYCOUNT_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
-if [[ -z "$TRAYCOUNT_WHEEL" ]]; then
-  echo "ERROR: The bundled traycount wheel is missing from app/ml/whl."
+# 3. Install bundled sop_sequence wheel
+SOP_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'sop_sequence-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
+if [[ -z "$SOP_WHEEL" ]]; then
+  echo "ERROR: The bundled sop_sequence wheel is missing from app/ml/whl."
   exit 1
 fi
-echo "Installing $(basename "$TRAYCOUNT_WHEEL")..."
-python -m pip install --no-deps --force-reinstall "$TRAYCOUNT_WHEEL"
+echo "Installing $(basename "$SOP_WHEEL")..."
+python -m pip install --no-deps --force-reinstall --no-cache-dir "$SOP_WHEEL"
 
 # 4. Pre-flight smoke test
 python -c "
-import torch, torchvision, timm, safetensors, huggingface_hub, mediapipe, importlib.metadata as md
+import torch, torchvision, timm, safetensors, huggingface_hub, mediapipe, openpyxl, yaml, cv2, importlib.metadata as md
 from ultralytics import YOLO
-from traycount import TrayCounter
+import sop_sequence
+from sop_sequence import infer, train
 print('PyTorch      :', torch.__version__)
 print('TorchVision  :', torchvision.__version__)
-print('TrayCount    :', md.version('traycount'))
+print('SOP Sequence :', md.version('sop-sequence'))
 print('CUDA Active  :', torch.cuda.is_available())
 if torch.cuda.is_available():
     print('GPU Device   :', torch.cuda.get_device_name(0))

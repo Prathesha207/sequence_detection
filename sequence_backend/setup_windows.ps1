@@ -6,7 +6,7 @@ param(
 # ==============================================================================
 # Sequence Detection - Windows Environment Setup Script
 # Configures Python virtual environment, CUDA PyTorch/TorchVision,
-# TrayCount ML dependencies & wheel, and Node.js frontend packages.
+# SOP Sequence (sop_sequence 1.0.9) dependencies & wheel, and frontend packages.
 # ==============================================================================
 $ErrorActionPreference = 'Continue'
 
@@ -301,7 +301,7 @@ if ($TorchCheck -like 'CUDA_OPERATIONAL*' -and $TorchVisionCheck -eq 'TV_OK') {
         }
         if ($LASTEXITCODE -eq 0) { $TorchInstalled = $true }
     } else {
-        # Try TrayCount tested CUDA 13.2 build first, then fallback to compatible CUDA indices
+        # Try SOP Sequence tested CUDA builds first, then fallback to compatible CUDA indices
         $CudaAttempts = @(
             @{ Index = 'https://download.pytorch.org/whl/cu132'; Pkgs = @('torch==2.15.0', 'torchvision==0.29.2'); Label = 'cu132 (torch 2.15.0)' },
             @{ Index = 'https://download.pytorch.org/whl/cu130'; Pkgs = @('torch', 'torchvision'); Label = 'cu130' },
@@ -331,9 +331,9 @@ if ($TorchCheck -like 'CUDA_OPERATIONAL*' -and $TorchVisionCheck -eq 'TV_OK') {
         throw "Failed to install a working CUDA PyTorch and torchvision build."
     }
 } elseif ($TorchCheck -eq 'CPU_OPERATIONAL' -and $TorchVisionCheck -eq 'TV_OK') {
-    Write-Host "[OK] CPU PyTorch and torchvision are installed. (Note: TrayCount inference requires an NVIDIA CUDA GPU)." -ForegroundColor Yellow
+    Write-Host "[OK] CPU PyTorch and torchvision are installed. (Note: SOP Sequence inference recommends an NVIDIA CUDA GPU)." -ForegroundColor Yellow
 } else {
-    Write-Host "[WARN] No NVIDIA GPU detected. Installing CPU-only PyTorch (TrayCount inference requires CUDA GPU)..." -ForegroundColor Yellow
+    Write-Host "[WARN] No NVIDIA GPU detected. Installing CPU-only PyTorch (SOP Sequence inference recommends CUDA GPU)..." -ForegroundColor Yellow
     & $VenvPython -m pip install --prefer-binary torch torchvision
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to install CPU PyTorch and torchvision."
@@ -344,7 +344,7 @@ if ($TorchCheck -like 'CUDA_OPERATIONAL*' -and $TorchVisionCheck -eq 'TV_OK') {
 $BackendCheck = try {
     & $VenvPython -c "
 import importlib.util as u
-pkgs = ['fastapi', 'uvicorn', 'ultralytics', 'cv2', 'mediapipe', 'yaml', 'timm', 'safetensors', 'huggingface_hub', 'scipy', 'torchvision']
+pkgs = ['fastapi', 'uvicorn', 'ultralytics', 'cv2', 'mediapipe', 'yaml', 'timm', 'safetensors', 'huggingface_hub', 'scipy', 'torchvision', 'openpyxl', 'PIL']
 if all(u.find_spec(p) is not None for p in pkgs):
     print('INSTALLED')
 else:
@@ -361,6 +361,19 @@ if ($BackendCheck -eq 'INSTALLED' -and -not $Clean) {
         & $VenvPython -m pip install --prefer-binary -r $ReqFile
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to install Python requirements from $ReqFile."
+        }
+    }
+    Write-Host "Installing mediapipe (--no-deps to preserve opencv-python)..."
+    & $VenvPython -m pip install --prefer-binary --no-deps mediapipe==1.2.3
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[WARN] Failed to install mediapipe==1.2.3; trying mediapipe==1.2.0 (--no-deps)..." -ForegroundColor Yellow
+        & $VenvPython -m pip install --prefer-binary --no-deps mediapipe==1.2.0
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[WARN] Failed to install mediapipe==1.2.0; falling back to latest mediapipe (--no-deps)..." -ForegroundColor Yellow
+            & $VenvPython -m pip install --prefer-binary --no-deps mediapipe
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to install mediapipe (--no-deps)."
+            }
         }
     }
 }
@@ -393,39 +406,45 @@ if ($CudaFinalCheck -like 'CUDA_ACTIVE:*') {
 } elseif ($HasNvidia) {
     Write-Host "[WARNING] NVIDIA GPU hardware was detected, but PyTorch is in CPU mode. Verify NVIDIA driver is up to date." -ForegroundColor Yellow
 } else {
-    Write-Host "[INFO] ML Inference configured for CPU mode (TrayCount requires CUDA GPU)." -ForegroundColor Cyan
+    Write-Host "[INFO] ML Inference configured for CPU mode (NVIDIA CUDA GPU recommended for full speed)." -ForegroundColor Cyan
 }
 
 # ------------------------------------------------------------------------------
-# 5. Install Bundled TrayCount Wheel
+# 5. Install Bundled SOP Sequence Wheel (sop_sequence)
 # ------------------------------------------------------------------------------
 Write-Host ""
-Write-Host "[5/7] Verifying TrayCount ML package..." -ForegroundColor Yellow
+Write-Host "[5/7] Verifying SOP Sequence (sop_sequence) ML package..." -ForegroundColor Yellow
 
-$TrayCountInstalled = & $VenvPython -c "from traycount import TrayCounter; print('INSTALLED')" 2>$null
-if ($TrayCountInstalled -eq 'INSTALLED' -and -not $Clean) {
-    Write-Host "[OK] TrayCount package is already installed." -ForegroundColor Green
+$WhlDir = Join-Path $BackendDir 'app\ml\whl'
+$SearchRoot = if (Test-Path $WhlDir) { $WhlDir } else { Join-Path $BackendDir 'app\ml' }
+$SopWheel = Get-ChildItem -Path $SearchRoot -Filter 'sop_sequence-*.whl' -Recurse -ErrorAction SilentlyContinue |
+    Sort-Object {
+        if ($_.Name -match 'sop_sequence-([0-9]+(\.[0-9]+)*)') {
+            try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
+        } else {
+            [System.Version]'0.0.0'
+        }
+    } -Descending |
+    Select-Object -First 1
+
+if (-not $SopWheel) {
+    throw "The bundled sop_sequence wheel is missing from app\ml\whl."
+}
+
+$TargetWhlVer = if ($SopWheel.Name -match 'sop_sequence-([0-9]+(\.[0-9]+)*)') { $matches[1] } else { '' }
+$InstalledSopVer = try {
+    & $VenvPython -c "import importlib.metadata as md, sop_sequence; from sop_sequence import infer, train; print(md.version('sop-sequence'))" 2>$null
+} catch { $null }
+if ($LASTEXITCODE -ne 0) { $InstalledSopVer = $null }
+$InstalledSopVer = if ($InstalledSopVer) { $InstalledSopVer.Trim() } else { $null }
+
+if ($InstalledSopVer -and ($InstalledSopVer -eq $TargetWhlVer -or -not $TargetWhlVer) -and -not $Clean) {
+    Write-Host "[OK] sop_sequence package v$InstalledSopVer is already installed." -ForegroundColor Green
 } else {
-    $WhlDir = Join-Path $BackendDir 'app\ml\whl'
-    $SearchRoot = if (Test-Path $WhlDir) { $WhlDir } else { Join-Path $BackendDir 'app\ml' }
-    $TrayCountWheel = Get-ChildItem -Path $SearchRoot -Filter 'traycount-*.whl' -Recurse -ErrorAction SilentlyContinue |
-        Sort-Object {
-            if ($_.Name -match 'traycount-([0-9]+(\.[0-9]+)*)') {
-                try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
-            } else {
-                [System.Version]'0.0.0'
-            }
-        } -Descending |
-        Select-Object -First 1
-
-    if (-not $TrayCountWheel) {
-        throw "The bundled traycount wheel is missing from app\ml\whl."
-    }
-
-    Write-Host "Installing $($TrayCountWheel.Name)..."
-    & $VenvPython -m pip install --prefer-binary --no-deps --force-reinstall $TrayCountWheel.FullName
+    Write-Host "Installing $($SopWheel.Name)..."
+    & $VenvPython -m pip install --prefer-binary --no-deps --force-reinstall --no-cache-dir $SopWheel.FullName
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to install $($TrayCountWheel.Name)."
+        throw "Failed to install $($SopWheel.Name)."
     }
 }
 
@@ -481,11 +500,14 @@ try:
     import safetensors
     import huggingface_hub
     import mediapipe
+    import openpyxl
+    import yaml
     from ultralytics import YOLO
-    from traycount import TrayCounter
+    import sop_sequence
+    from sop_sequence import infer, train
     tv = importlib.metadata.version('torchvision')
-    tc = importlib.metadata.version('traycount')
-    print(f'PASS|{torch.__version__}|{tv}|{tc}')
+    sv = importlib.metadata.version('sop-sequence')
+    print(f'PASS|{torch.__version__}|{tv}|{sv}')
 except Exception as e:
     print(f'FAIL|{e}', file=sys.stderr)
     sys.exit(1)
@@ -494,7 +516,7 @@ except Exception as e:
 if ($LASTEXITCODE -ne 0 -or -not ($SmokeTestResult -match '^PASS\|')) {
     throw "Pre-flight inference verification failed: $SmokeTestResult. Inference would fail at runtime."
 }
-Write-Host "[OK] Pre-flight inference smoke test PASSED! (YOLO, MediaPipe, timm, safetensors, TrayCount, and torchvision ready)." -ForegroundColor Green
+Write-Host "[OK] Pre-flight inference smoke test PASSED! (YOLO, MediaPipe, timm, safetensors, sop_sequence, openpyxl, and torchvision ready)." -ForegroundColor Green
 
 # ------------------------------------------------------------------------------
 # Completion Summary
@@ -507,12 +529,12 @@ Write-Host ""
 
 & $VenvPython -c "
 import torch, torchvision, importlib.metadata as md
-print(f'  PyTorch Version     : {torch.__version__}')
-print(f'  TorchVision Version : {torchvision.__version__}')
-print(f'  TrayCount Version   : {md.version(\"traycount\")}')
-print(f'  CUDA Enabled        : {torch.cuda.is_available()}')
+print(f'  PyTorch Version       : {torch.__version__}')
+print(f'  TorchVision Version   : {torchvision.__version__}')
+print(f'  SOP Sequence Version  : {md.version(\"sop-sequence\")}')
+print(f'  CUDA Enabled          : {torch.cuda.is_available()}')
 if torch.cuda.is_available():
-    print(f'  GPU Device          : {torch.cuda.get_device_name(0)}')
+    print(f'  GPU Device            : {torch.cuda.get_device_name(0)}')
 "
 Write-Host ""
 Write-Host "Next Steps:" -ForegroundColor Cyan

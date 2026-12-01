@@ -1,0 +1,44 @@
+# requirements_detection.txt - the OBJECT DETECTION environment ("Detect objects" + the detector training of step P)
+# Runs: detection_train.py (SOP objects, SAM2, DINOv2 check, SAM2 tracking, YOLO repair, YOLOv8s training),
+#       WeDetect-L (the fallback detector). Tested 1 Dec 2026: Windows 11, Python 3.10.20, NVIDIA GPU 8 GB, CUDA 12.8.
+#
+#   conda create -n groundedsam python=3.10 -y
+#   conda activate groundedsam
+#   pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements_detection.txt
+#   pip install "git+https://github.com/facebookresearch/sam2.git"          (SAM2, the 'sam2' package)
+#
+# Files this environment needs (downloaded once):
+#   SAM2.1 large checkpoint   sam2.1_hiera_large.pt   https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt
+#   WeDetect (fallback)       git clone https://github.com/WeChatCV/WeDetect  + checkpoints/wedetect_large.pth (3.2 GB)
+#                             + xlm-roberta-large (text encoder) in the WeDetect folder (its README)
+#   DINOv2 (timm) + YOLO base weights: downloaded automatically on first use
+# Then set their paths in training/config.json -> "detection".
+#
+# torch / torchvision: from the CUDA index above (NOT from PyPI, which is the CPU build)
+
+ultralytics==8.4.48
+timm==1.0.26
+transformers==4.57.6
+tokenizers==0.22.2
+safetensors==0.7.0
+huggingface-hub==0.36.2
+accelerate==1.15.0
+numpy==2.2.6
+scipy==1.15.3
+scikit-learn==1.7.1
+opencv-python==4.13.0.92
+pillow==12.1.1
+matplotlib==3.10.9
+PyYAML==6.0.3
+tqdm==4.67.3
+psutil==7.0.0
+# SAM2's own dependencies
+hydra-core==1.3.2
+iopath==0.1.10
+omegaconf==2.3.0
+# labels / datasets
+pycocotools==2.0.11
+supervision==0.28.0
+addict==2.4.0
+openpyxl==3.1.5

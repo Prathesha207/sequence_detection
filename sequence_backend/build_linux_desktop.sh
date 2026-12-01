@@ -95,13 +95,16 @@ else
   python -m pip install --prefer-binary torch torchvision
 fi
 
-# 2. Install backend + TrayCount ML requirements
+# 2. Install backend + SOP Sequence ML requirements
 python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
+python -m pip install --prefer-binary --no-deps mediapipe==1.2.3 \
+  || python -m pip install --prefer-binary --no-deps mediapipe==1.2.0 \
+  || python -m pip install --prefer-binary --no-deps mediapipe
 
-# 3. Install bundled TrayCount wheel
-TRAYCOUNT_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
-[[ -n "$TRAYCOUNT_WHEEL" ]] || { echo "The bundled traycount wheel is missing from app/ml/whl."; exit 1; }
-python -m pip install --no-deps --force-reinstall "$TRAYCOUNT_WHEEL"
+# 3. Install bundled sop_sequence wheel
+SOP_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'sop_sequence-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
+[[ -n "$SOP_WHEEL" ]] || { echo "The bundled sop_sequence wheel is missing from app/ml/whl."; exit 1; }
+python -m pip install --no-deps --force-reinstall --no-cache-dir "$SOP_WHEEL"
 
 cd "$BACKEND_DIR"
 rm -rf "$BACKEND_DIR/build" "$BACKEND_DIR/dist"
@@ -123,6 +126,7 @@ pyinstaller --noconfirm --clean --onedir --name backend "$BACKEND_DIR/run.py" \
   --copy-metadata timm \
   --copy-metadata safetensors \
   --copy-metadata huggingface_hub \
+  --copy-metadata sop-sequence \
   --collect-all app \
   --collect-all fastapi \
   --collect-all starlette \
@@ -140,7 +144,8 @@ pyinstaller --noconfirm --clean --onedir --name backend "$BACKEND_DIR/run.py" \
   --collect-all timm \
   --collect-all safetensors \
   --collect-all huggingface_hub \
-  --collect-all traycount
+  --collect-all openpyxl \
+  --collect-all sop_sequence
 
 # Strip non-runtime development files directly in dist/backend
 chmod +x "$BACKEND_DIR/dist/backend/backend"

@@ -1,58 +1,73 @@
 import { create } from 'zustand';
-import { SOPStep, SOPModel } from '../types';
+import { SOPStep, SOPModel, MLSequenceItem } from '../types';
 
 export interface Detection {
   id: number | string;
-  species: string;
-  confidence: number;
-  isAnomaly: boolean;
-  provisional: boolean;
-  bbox: [number, number, number, number];
-  thumbnail?: string | null;
+  name?: string;
+  conf?: number;
+  box?: [number, number, number, number];
+  model?: string;
+}
+
+export interface MLStatusBar {
+  status: string;
+  color?: string;
+  model?: string;
+  steps_done?: number;
+  steps_total?: number;
+  order_done?: number[];
+  text?: string;
 }
 
 export type SessionLifecycleStatus =
   | 'idle' | 'queued' | 'processing' | 'completed' | 'error' | 'stopped';
-export type FrameStatus = 'WARMING' | 'NORMAL' | 'ANOMALY' | 'HAND';
+export type FrameStatus =
+  | 'INSPECTING'
+  | 'STEP IN PROGRESS'
+  | 'OUT OF ORDER'
+  | 'NORMAL'
+  | 'ANOMALY'
+  | 'UNCERTAIN';
 
 export interface InferenceStats {
   [x: string]: any;
   session_id: string;
   status: SessionLifecycleStatus | FrameStatus | string;
-  frames_processed: number;
+  state?: string;
+  status_color?: string | null;
+  status_bar?: MLStatusBar | null;
+  frame: number;
+  t?: number;
   total_frames: number;
   progress: number;
   fps: number;
-  latency_ms?: number | string | Record<string, any>;
-  latency_breakdown?: any;
+  frame_ms?: number;
+  stage_ms?: Record<string, number>;
 
-  // SOP Sequence fields from ML orchestrator
-  active_model: string;
-  sequence: number[];      // e.g. [1, 3, 2]
-  doing: number[] | number | null;
+  // SOP Sequence fields passed directly from sop_sequence 1.0.7
+  model?: string | null;
+  sequence: Array<MLSequenceItem | number>;
+  order_done?: number[];
+  steps: SOPStep[];
+  steps_done?: number;
+  steps_total?: number;
+  doing?: number[];
+  taken?: number[];
+  taken_back?: number[];
   pending?: Record<string, number>;
   warnings?: Record<string, string>;
-  taken?: number[];
-  steps: SOPStep[];
-  total_steps: number;
-  steps_done_count: number;
-  steps_progress: number;
-  is_anomaly_frame: boolean;
-  is_order_warning?: boolean;
+  events?: any[];
   verdict: 'NORMAL' | 'ANOMALY' | 'UNCERTAIN' | null;
-  activity_log: Array<{ t: number; text: string }>;
+  anomalies?: string[];
+  seconds?: number;
+  final?: boolean;
+  error?: string;
 
   // Video / Canvas telemetry
   detections: Detection[];
   video_width: number;
   video_height: number;
   original_filename: string | null;
-
-  // Telemetry metadata
-  anchor_locked?: boolean;
-  hand_detected?: boolean;
-  reasons?: string[];
-  thumbnails?: any[];
 }
 
 interface InferenceStoreState {
@@ -77,36 +92,37 @@ interface InferenceStoreState {
 const initialStats: InferenceStats = {
   session_id: '',
   status: 'idle',
-  frames_processed: 0,
+  state: 'IDLE',
+  status_color: null,
+  status_bar: null,
+  frame: 0,
+  t: 0,
   total_frames: 0,
   progress: 0,
   fps: 0,
-  latency_ms: 0,
+  frame_ms: 0,
+  stage_ms: {},
 
-  active_model: '',
+  model: '',
   sequence: [],
+  order_done: [],
+  steps: [],
+  steps_done: 0,
+  steps_total: 0,
   doing: [],
+  taken: [],
+  taken_back: [],
   pending: {},
   warnings: {},
-  taken: [],
-  steps: [],
-  total_steps: 0,
-  steps_done_count: 0,
-  steps_progress: 0,
-  is_anomaly_frame: false,
-  is_order_warning: false,
+  events: [],
   verdict: null,
-  activity_log: [],
+  anomalies: [],
+  final: false,
 
   detections: [],
-  thumbnails: [],
   video_width: 0,
   video_height: 0,
   original_filename: null,
-
-  anchor_locked: true,
-  hand_detected: false,
-  reasons: [],
 };
 
 export const useInferenceStore = create<InferenceStoreState>((set) => ({

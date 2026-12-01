@@ -90,7 +90,7 @@ if (Test-Path $VenvPython) {
         $check = & $VenvPython -c "
 import sys
 try:
-    import fastapi, uvicorn, cv2, torch, torchvision, yaml, ultralytics, mediapipe, timm, safetensors, huggingface_hub, scipy
+    import fastapi, uvicorn, cv2, torch, torchvision, yaml, ultralytics, mediapipe, timm, safetensors, huggingface_hub, scipy, PIL
     print('VENV_HEALTHY')
 except Exception:
     sys.exit(1)
@@ -112,40 +112,47 @@ if (-not $VenvHealthy) {
 }
 
 # ------------------------------------------------------------------------------
-# 2. Fast pre-flight check: install bundled TrayCount wheel if missing
+# 2. Fast pre-flight check: install/upgrade bundled sop_sequence wheel if needed
 # ------------------------------------------------------------------------------
-$TrayCountOk = try {
-    $tcOut = & $VenvPython -c "
-import sys
+$WhlDir = Join-Path $BackendDir 'app\ml\whl'
+$SearchRoot = if (Test-Path $WhlDir) { $WhlDir } else { Join-Path $BackendDir 'app\ml' }
+$SopWheel = Get-ChildItem -Path $SearchRoot -Filter 'sop_sequence-*.whl' -Recurse -ErrorAction SilentlyContinue |
+    Sort-Object {
+        if ($_.Name -match 'sop_sequence-([0-9]+(\.[0-9]+)*)') {
+            try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
+        } else {
+            [System.Version]'0.0.0'
+        }
+    } -Descending | Select-Object -First 1
+
+$TargetWhlVer = if ($SopWheel -and $SopWheel.Name -match 'sop_sequence-([0-9]+(\.[0-9]+)*)') { $matches[1] } else { '' }
+$SopOk = try {
+    $sopOut = & $VenvPython -c "
+import sys, importlib.metadata as md
 try:
-    from traycount import TrayCounter
-    print('TRAYCOUNT_OK')
+    import sop_sequence
+    from sop_sequence import infer, train
+    print('SOP_OK:' + md.version('sop-sequence'))
 except Exception:
     sys.exit(1)
 " 2>&1
-    ($LASTEXITCODE -eq 0 -and ($tcOut -match 'TRAYCOUNT_OK'))
+    if ($LASTEXITCODE -eq 0 -and ($sopOut -match 'SOP_OK:(.+)')) {
+        $installedVer = $matches[1].Trim()
+        (-not $TargetWhlVer) -or ($installedVer -eq $TargetWhlVer)
+    } else {
+        $false
+    }
 } catch { $false }
 
-if (-not $TrayCountOk) {
-    $WhlDir = Join-Path $BackendDir 'app\ml\whl'
-    $SearchRoot = if (Test-Path $WhlDir) { $WhlDir } else { Join-Path $BackendDir 'app\ml' }
-    $TrayCountWheel = Get-ChildItem -Path $SearchRoot -Filter 'traycount-*.whl' -Recurse -ErrorAction SilentlyContinue |
-        Sort-Object {
-            if ($_.Name -match 'traycount-([0-9]+(\.[0-9]+)*)') {
-                try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
-            } else {
-                [System.Version]'0.0.0'
-            }
-        } -Descending | Select-Object -First 1
-
-    if ($TrayCountWheel) {
-        Write-Host "[PRE-FLIGHT] Installing $($TrayCountWheel.Name)..." -ForegroundColor Yellow
-        & $VenvPython -m pip install --quiet --no-deps --force-reinstall $TrayCountWheel.FullName
+if (-not $SopOk) {
+    if ($SopWheel) {
+        Write-Host "[PRE-FLIGHT] Installing $($SopWheel.Name)..." -ForegroundColor Yellow
+        & $VenvPython -m pip install --quiet --no-deps --force-reinstall --no-cache-dir $SopWheel.FullName
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "[WARN] Failed to install $($TrayCountWheel.Name)." -ForegroundColor Yellow
+            Write-Host "[WARN] Failed to install $($SopWheel.Name)." -ForegroundColor Yellow
         }
     } else {
-        Write-Host "[WARN] traycount wheel not found in app\ml\whl." -ForegroundColor Yellow
+        Write-Host "[WARN] sop_sequence wheel not found in app\ml\whl." -ForegroundColor Yellow
     }
 }
 

@@ -24,28 +24,30 @@ def _file_hash(path: str) -> str:
 @router.get("/ml-module-info")
 def ml_module_info():
     """
-    Reports installed sop_inference / sequence_inference modules,
+    Reports installed sop_sequence / sequence_inference modules,
     wheel version, and trained model availability.
     """
     info = {"import_succeeded": False}
     try:
+        import sop_sequence as ss
         from app.ml import sequence_inference as seqinf
         seqinf.prepare_environment()
         infer_mod = seqinf.import_infer()
-        file_path = getattr(infer_mod, "__file__", None)
+        file_path = getattr(infer_mod, "__file__", None) or getattr(ss, "__file__", None)
         info.update({
-            "module_name": "sop_inference",
+            "module_name": "sop_sequence",
             "import_succeeded": True,
             "file_path": file_path,
+            "data_folder": str(getattr(ss, "data_folder", "")),
             "is_installed_wheel": bool(
                 file_path and ("site-packages" in file_path or "dist-packages" in file_path)
             ),
             "last_modified": os.path.getmtime(file_path) if file_path and os.path.exists(file_path) else None,
             "sha256_short": _file_hash(file_path) if file_path else None,
-            "version": getattr(infer_mod, "__version__", "1.0.2"),
+            "version": getattr(ss, "__version__", None),
         })
         try:
-            info["installed_wheel_version"] = md.version("sop_inference")
+            info["installed_wheel_version"] = md.version("sop-sequence")
         except md.PackageNotFoundError:
             info["installed_wheel_version"] = None
     except Exception as e:

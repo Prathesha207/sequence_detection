@@ -91,7 +91,7 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
     }
   };
 
-  const isVideoMode = sourceType === 'sample-pond' || sourceType === 'uploaded-video';
+  const isVideoMode = sourceType === 'uploaded-video';
   const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
 
   return (

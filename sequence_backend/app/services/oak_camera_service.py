@@ -1527,7 +1527,10 @@ class OakCameraService:
 
                     if frame is None:
                         if _got_eof:
+                            from app.ml.camera_inference_service import finish_session
+                            final_stats = finish_session(session_id) or {}
                             done_result = {
+                                **final_stats,
                                 "status": "INFERENCE_COMPLETE",
                                 "done": True,
                                 "metrics": {

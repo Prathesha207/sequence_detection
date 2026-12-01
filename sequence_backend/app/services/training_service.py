@@ -1,21 +1,23 @@
 """
-training_service.py - Real SOP sequence training pipeline runner using the installed sop_sequence wheel.
-Spawns `sop_sequence.train` in a dedicated subprocess, parses live stage / [progress] / loss stdout
-telemetry, persists job history to SQLite, and deploys trained packages into active inference.
+training_service.py - Lean SOP sequence training orchestrator using sop_sequence 1.0.7.
+Calls `sop_sequence.train()` directly with `on_progress`, `on_sop`, `on_log`, and `stop_event`,
+persists job history to SQLite, and deploys trained packages into active inference.
 """
 
+import ast
+import importlib
 import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import sop_sequence as ss
 
 from app.core.app_paths import APP_DIR
 from app.core.database import Base, SessionLocal, engine
@@ -38,62 +40,58 @@ def _get_packages_dir() -> Path:
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
 
-_RE_STAGE_START = re.compile(r"^\[(\d+)\s+([^\]]+)\]\s+\.\.\.")
-_RE_STAGE_DONE = re.compile(r"^\[(\d+)\s+([^\]]+)\]\s+done in\s+([\d.]+)\s*s")
-_RE_STAGE2_STEP = re.compile(r"^\s*(\d+)\.\s+(.+?)\s+\[object:\s*(.+?)\]\s*$")
+
 _RE_PROMPT_STEP = re.compile(r"^\s*(\d+)[.)\]:-]\s*(.+?)\s*$")
-_RE_PROGRESS = re.compile(r"^\[progress\]\s+(.+?)(?:\s+\(~(\d+)s left\))?\s*(?:\((\d+)%\))?$")
-_RE_ITER_LOSS = re.compile(r"^\s*(TCN|LSTR|Action)\s+iter\s+(\d+)\s+loss\s+([\d.]+)", re.IGNORECASE)
-_RE_FINAL_ACTION_LOSS = re.compile(r"final loss\s+([\d.]+)", re.IGNORECASE)
 
 
-_STAGE_META: Dict[str, Tuple[str, str, int]] = {
-    "inputs": ("Validating Inputs", "Checking video file, prompt & wheel config", 1),
-    "detectors": ("Loading Detectors", "Loading YOLO object detector weights & classes", 2),
-    "spec": ("Parsing SOP Steps", "Matching numbered SOP steps to detector objects", 1),
-    "places": ("Place Learning", "Sampling frames & learning workspace object places", 30),
-    "save": ("Saving Model Spec", "Writing model configuration & learned places", 1),
-    "step model": ("Step Model Training", "Extracting features & training sequence step model", 40),
-    "references": ("Visual References", "Building visual reference prototypes per step", 15),
-    "action model": ("Action Model & Self-Check", "Training action matcher & verifying step sequence", 30),
-    "finish": ("Finalizing Model", "Saving active model package & writing result.json", 2),
-}
+def _parse_stage_info(ts_text: str) -> List[Tuple[int, str, str, str]]:
+    """Extract STAGE_INFO {idx: (key, title, detail)} directly from wheel train_sequence.py."""
+    m = re.search(r"STAGE_INFO\s*=\s*(\{.*?\n\})", ts_text, re.DOTALL)
+    if m:
+        try:
+            raw = ast.literal_eval(m.group(1))
+            if isinstance(raw, dict):
+                return sorted(
+                    ((int(k), str(v[0]), str(v[1]), str(v[2])) for k, v in raw.items() if isinstance(v, tuple) and len(v) >= 3),
+                    key=lambda x: x[0],
+                )
+        except Exception:
+            pass
+    matches = re.findall(r'@stage\(\s*(\d+)\s*,\s*"([^"]+)"\s*\)', ts_text)
+    return sorted(((int(n), key, key, "") for n, key in matches), key=lambda x: x[0])
 
 
-def _build_stage_list(wheel_cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[int, Tuple[int, int]]]:
-    """Build ordered stage descriptors and proportional progress bands from ML's @stage definitions."""
-    raw_stages: List[Tuple[int, str]] = wheel_cfg.get("stages") or [
-        (0, "inputs"), (1, "detectors"), (2, "spec"), (3, "places"),
-        (4, "save"), (5, "step model"), (6, "references"), (7, "action model"), (8, "finish"),
+def _build_stage_list(wheel_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build ordered stage descriptors from ML's STAGE_INFO definitions."""
+    raw_stages = wheel_cfg.get("stages") or []
+    return [
+        {
+            "id": idx,
+            "key": key,
+            "title": title,
+            "description": detail,
+            "status": "pending",
+            "duration_seconds": None,
+            "sub_progress": None,
+        }
+        for idx, key, title, detail in raw_stages
     ]
-    total_est = sum(_STAGE_META.get(k, (k.title(), "", 10))[2] for _, k in raw_stages) or 1
-    stages: List[Dict[str, Any]] = []
-    bands: Dict[int, Tuple[int, int]] = {}
-    cursor = 0.0
-    for idx, key in raw_stages:
-        title, desc, est_s = _STAGE_META.get(key, (key.replace("_", " ").title(), f"Running {key}", 10))
-        share = (est_s / total_est) * 99.0
-        b_start = int(round(cursor))
-        cursor += share
-        b_end = min(99, max(b_start + 1, int(round(cursor))))
-        bands[idx] = (b_start, b_end)
-        stages.append(
-            {
-                "id": idx,
-                "key": key,
-                "title": title,
-                "description": desc,
-                "status": "pending",
-                "duration_seconds": None,
-                "estimated_seconds": est_s,
-                "sub_progress": None,
-            }
-        )
-    return stages, bands
+
+
+def _resolve_external_config_path() -> Optional[str]:
+    """Return app/ml/config/config.json (or per-user APP_DIR/config.json) if present on disk."""
+    candidates = [
+        APP_DIR / "config.json",
+        Path(__file__).resolve().parent.parent / "ml" / "config" / "config.json",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def _read_wheel_config() -> Dict[str, Any]:
-    """Read training defaults (kind, fps, total_stages, stages) directly from the installed sop_sequence wheel."""
+    """Read training defaults (kind, fps, total_stages, stages) from wheel + external config.json."""
     info: Dict[str, Any] = {"kind": "", "fps": 0.0, "total_stages": 9, "stages": []}
     try:
         import sop_sequence
@@ -103,13 +101,19 @@ def _read_wheel_config() -> Dict[str, Any]:
             cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
             info["kind"] = str(cfg.get("kind") or "").upper()
             info["fps"] = float(cfg.get("fps") or 0.0)
+        ext_cfg = _resolve_external_config_path()
+        if ext_cfg:
+            ext = json.loads(Path(ext_cfg).read_text(encoding="utf-8-sig"))
+            if ext.get("kind"):
+                info["kind"] = str(ext["kind"]).upper()
+            if ext.get("fps") is not None:
+                info["fps"] = float(ext["fps"])
         ts_file = pkg_dir / "training" / "train_sequence.py"
         if ts_file.is_file():
-            matches = re.findall(r'@stage\(\s*(\d+)\s*,\s*"([^"]+)"\s*\)', ts_file.read_text(encoding="utf-8"))
-            if matches:
-                parsed = sorted(((int(n), title) for n, title in matches), key=lambda x: x[0])
+            parsed = _parse_stage_info(ts_file.read_text(encoding="utf-8"))
+            if parsed:
                 info["stages"] = parsed
-                info["total_stages"] = max(n for n, _ in parsed) + 1
+                info["total_stages"] = max(n for n, *_ in parsed) + 1
     except Exception as e:
         logger.debug(f"Could not read wheel training config: {e}")
     return info
@@ -215,17 +219,35 @@ def _ensure_inference_workspace(workspace: Path) -> None:
 
 
 class RealTrainingService:
-    """Runs sop_sequence wheel training via subprocess.Popen with live stdout telemetry."""
+    """Orchestrates sop_sequence 1.0.7 training via sop_sequence.train() callbacks."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._current_job: Optional[Dict[str, Any]] = None
-        self._proc: Optional[subprocess.Popen] = None
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._job_output_dirs: Dict[str, Path] = {}
         self._job_start_ts: Dict[str, float] = {}
+        self._detection_setup: Optional[Dict[str, Any]] = None
         self._ensure_table()
+
+    def get_external_config_path(self) -> Optional[str]:
+        return _resolve_external_config_path()
+
+    def check_detection_setup(self, refresh: bool = False) -> Dict[str, Any]:
+        """Run sop_sequence.train.check_setup(config=...) to verify detection environment readiness."""
+        if self._detection_setup is not None and not refresh:
+            return dict(self._detection_setup)
+        cfg_path = self.get_external_config_path()
+        try:
+            tm = importlib.import_module("sop_sequence.train")
+            res = dict(tm.check_setup(config=cfg_path))
+        except Exception as e:
+            res = {"ok": False, "message": f"Failed checking detection setup: {e}"}
+        if cfg_path:
+            res.setdefault("external_config", cfg_path)
+        self._detection_setup = res
+        return dict(res)
 
     def get_default_output_dir(self) -> str:
         return str(_get_packages_dir().parent)
@@ -315,8 +337,8 @@ class RealTrainingService:
             row.train_loss = float(job.get("train_loss") or 0.0)
             row.val_loss = float(job.get("val_loss") or 0.0)
             row.accuracy = float(job.get("accuracy") or 0.0)
-            row.eta_seconds = int(job.get("eta_seconds", 0))
-            row.elapsed_seconds = int(job.get("elapsed_seconds", 0))
+            row.eta_seconds = int(job.get("eta_seconds") or 0)
+            row.elapsed_seconds = int(job.get("elapsed_seconds") or 0)
             row.steps_json = json.dumps(job.get("steps", []))
             row.logs_json = json.dumps(job.get("logs", [])[-300:])
             row.metrics_json = json.dumps(job.get("metrics_history", []))
@@ -361,7 +383,6 @@ class RealTrainingService:
         with self._lock:
             if self._current_job is not None and (not job_id or self._current_job.get("job_id") == job_id):
                 snap = dict(self._current_job)
-                snap.pop("_stage_bands", None)
                 if snap.get("status") in ("preparing", "training", "evaluating"):
                     st_ts = self._job_start_ts.get(snap["job_id"])
                     if st_ts:
@@ -441,16 +462,6 @@ class RealTrainingService:
         finally:
             db.close()
 
-    def _resolve_wheel_train_script(self) -> Path:
-        try:
-            import sop_sequence.train as whl_train
-            p = Path(whl_train.__file__).resolve()
-            if p.is_file():
-                return p
-        except Exception as e:
-            raise RuntimeError(f"sop_sequence wheel is not installed in Python environment: {e}") from e
-        raise RuntimeError("sop_sequence.train module file missing in site-packages")
-
     def _resolve_detector_weights(self, base_detector: str) -> Optional[Path]:
         """Resolve a user-selected YOLO .pt weights file from the sop_sequence wheel.
         Returns None when base_detector is empty ('Auto') so train.py uses wheel models.json directly.
@@ -516,11 +527,6 @@ class RealTrainingService:
             if not video_path:
                 return {"error": "Training video file not found on disk. Please upload or record a video first."}
 
-            try:
-                train_script = self._resolve_wheel_train_script()
-            except RuntimeError as e:
-                return {"error": str(e)}
-
             weights_path = self._resolve_detector_weights(base_detector)
 
             if not app_state.try_enter_training(job_id):
@@ -563,10 +569,9 @@ class RealTrainingService:
                 init_logs.append(f"[{_format_ts_prefix()}] Detector weights: Auto (wheel models.json)")
 
             wheel_cfg = _read_wheel_config()
-            stages_list, stage_bands = _build_stage_list(wheel_cfg)
-            total_stages = max(1, len(stages_list))
+            stages_list = _build_stage_list(wheel_cfg)
+            total_stages = max(1, len(stages_list) or wheel_cfg["total_stages"])
             self._job_start_ts[job_id] = time.time()
-            total_est_eta = sum(int(s.get("estimated_seconds") or 0) for s in stages_list)
             initial_job = {
                 "job_id": job_id,
                 "status": "preparing",
@@ -576,15 +581,14 @@ class RealTrainingService:
                 "train_loss": 0.0,
                 "val_loss": None,
                 "accuracy": None,
-                "eta_seconds": total_est_eta,
+                "eta_seconds": None,
                 "stage_eta_seconds": None,
                 "stage_name": stages_list[0]["title"] if stages_list else "Preparing",
-                "stage_detail": "Starting ML training pipeline...",
+                "stage_detail": stages_list[0]["description"] if stages_list else "",
                 "elapsed_seconds": 0,
                 "logs": init_logs,
                 "metrics_history": [],
                 "stages": stages_list,
-                "_stage_bands": stage_bands,
                 "selected_video": video_name or Path(video_path).name,
                 "model_name": model_name,
                 "model_kind": wheel_cfg["kind"],
@@ -604,8 +608,8 @@ class RealTrainingService:
             self._stop_event.clear()
 
             self._worker_thread = threading.Thread(
-                target=self._run_training_subprocess,
-                args=(job_id, train_script, video_path, output_dir, weights_path, prompt, model_name),
+                target=self._run_training,
+                args=(job_id, video_path, output_dir, weights_path, prompt, model_name),
                 daemon=True,
             )
             self._worker_thread.start()
@@ -613,35 +617,120 @@ class RealTrainingService:
             return {"job": dict(self._current_job)}
 
     def stop_training(self, job_id: str) -> Dict[str, Any]:
-        proc_to_kill = None
         snapshot = None
+        worker = None
         with self._lock:
             if not self._current_job:
                 return {"status": "not_running"}
             self._stop_event.set()
-            proc_to_kill = self._proc
+            worker = self._worker_thread
             self._current_job["status"] = "stopped"
             self._current_job["logs"].append(f"[{_format_ts_prefix()}] Training stop requested by user.")
             snapshot = dict(self._current_job)
 
-        if proc_to_kill is not None and proc_to_kill.poll() is None:
-            try:
-                proc_to_kill.terminate()
-                try:
-                    proc_to_kill.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc_to_kill.kill()
-            except Exception as e:
-                logger.warning(f"Error terminating training subprocess: {e}")
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=8.0)
 
         if snapshot:
             self._upsert_session(snapshot)
         return {"job": snapshot}
 
-    def _run_training_subprocess(
+    def _apply_ml_event(self, job: Dict[str, Any], ev: Dict[str, Any], metric_step_idx: int) -> Tuple[int, int]:
+        """Update job state directly from a structured sop_sequence 1.0.7 progress event."""
+        kind = ev.get("kind")
+        stages_arr = job.get("stages") or []
+        st_num = ev.get("stage") if isinstance(ev.get("stage"), int) else job.get("current_epoch", 0)
+
+        if ev.get("overall_pct") is not None:
+            job["progress_percent"] = max(job.get("progress_percent", 0), min(99, int(round(float(ev["overall_pct"])))))
+        if ev.get("elapsed_s") is not None:
+            job["elapsed_seconds"] = int(round(float(ev["elapsed_s"])))
+        if "eta_s" in ev:
+            job["eta_seconds"] = int(round(float(ev["eta_s"]))) if ev["eta_s"] is not None else None
+        if "stage_eta_s" in ev:
+            job["stage_eta_seconds"] = int(round(float(ev["stage_eta_s"]))) if ev["stage_eta_s"] is not None else None
+        if ev.get("stage_name"):
+            job["stage_name"] = str(ev["stage_name"])
+        if ev.get("message") or ev.get("stage_detail"):
+            job["stage_detail"] = str(ev.get("message") or ev.get("stage_detail"))
+
+        if kind == "stage_started":
+            job["current_epoch"] = st_num
+            for s in stages_arr:
+                if s["id"] < st_num and s["status"] != "done":
+                    s["status"] = "done"
+                elif s["id"] == st_num:
+                    s["status"] = "active"
+                    s["sub_progress"] = 0
+                    if ev.get("stage_name"):
+                        s["title"] = str(ev["stage_name"])
+                    if ev.get("stage_detail"):
+                        s["description"] = str(ev["stage_detail"])
+            if st_num >= 3:
+                job["status"] = "evaluating" if st_num == 7 else "training"
+        elif kind == "stage_done":
+            for s in stages_arr:
+                if s["id"] <= st_num:
+                    s["status"] = "done"
+                    s["sub_progress"] = 100
+                    if s["id"] == st_num and ev.get("seconds") is not None:
+                        s["duration_seconds"] = round(float(ev["seconds"]), 1)
+            job["current_epoch"] = st_num + 1
+            if ev.get("steps"):
+                job["steps"] = [
+                    {
+                        "id": s.get("id", idx + 1),
+                        "action_query": s.get("label") or f"Step {idx + 1}",
+                        "part": s.get("object") or "",
+                        "count": 1,
+                    }
+                    for idx, s in enumerate(ev["steps"])
+                ]
+        elif kind == "sop_ready" and ev.get("steps"):
+            job["steps"] = [
+                {
+                    "id": s.get("id", idx + 1),
+                    "action_query": s.get("label") or f"Step {idx + 1}",
+                    "part": s.get("object") or "",
+                    "count": 1,
+                }
+                for idx, s in enumerate(ev["steps"])
+            ]
+        elif kind == "scan":
+            pct = ev.get("scan_pct") if ev.get("scan_pct") is not None else ev.get("stage_pct")
+            if pct is not None:
+                st_obj = next((s for s in stages_arr if s["id"] == st_num), None)
+                if st_obj:
+                    st_obj["sub_progress"] = int(round(float(pct)))
+        elif kind == "iter":
+            kind_tag = str(ev.get("model") or "TCN")
+            it_num = int(ev.get("iter") or 0)
+            loss_val = round(float(ev.get("loss") or 0.0), 4)
+            if kind_tag.upper() in ("TCN", "LSTR"):
+                job["model_kind"] = kind_tag.upper()
+            job["train_loss"] = loss_val
+            if ev.get("stage_pct") is not None:
+                st_obj = next((s for s in stages_arr if s["id"] == st_num), None)
+                if st_obj:
+                    st_obj["sub_progress"] = int(round(float(ev["stage_pct"])))
+            metric_step_idx += 1
+            job["metrics_history"].append(
+                {
+                    "epoch": metric_step_idx,
+                    "iter": it_num,
+                    "label": f"{kind_tag} iter {it_num}",
+                    "train_loss": loss_val,
+                    "val_loss": None,
+                    "accuracy": None,
+                    "step_accuracy": None,
+                    "timestamp": int(time.time()),
+                }
+            )
+        return st_num, metric_step_idx
+
+    def _run_training(
         self,
         job_id: str,
-        train_script: Path,
         video_path: str,
         output_dir: Path,
         weights_path: Optional[Path],
@@ -650,242 +739,93 @@ class RealTrainingService:
     ) -> None:
         start_time = self._job_start_ts.get(job_id) or time.time()
         self._job_start_ts[job_id] = start_time
-        cmd = [
-            sys.executable,
-            "-u",
-            str(train_script),
-            "--input",
-            video_path,
-            "--output_dir",
-            str(output_dir),
-            "--prompt",
-            prompt,
-            "--name",
-            model_name,
-        ]
-        if weights_path and weights_path.is_file():
-            cmd += ["--weights", str(weights_path)]
 
-        logger.info(f"[TRAIN] Spawning subprocess for {job_id}: {' '.join(cmd)}")
-        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        proc: Optional[subprocess.Popen] = None
+        logger.info(f"[TRAIN] Calling sop_sequence.train() for {job_id} -> {output_dir}")
         current_stage = 0
         metric_step_idx = 0
         last_persist = 0.0
 
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=creation_flags,
-            )
+        def _on_progress(ev: Dict[str, Any]) -> None:
+            nonlocal current_stage, metric_step_idx, last_persist
+            snapshot = None
+            now = time.time()
             with self._lock:
-                self._proc = proc
-            app_state.set_active_pid(proc.pid)
+                if not self._current_job or self._current_job["job_id"] != job_id:
+                    return
+                job = self._current_job
+                current_stage, metric_step_idx = self._apply_ml_event(job, ev, metric_step_idx)
+                if now - last_persist >= 1.5:
+                    snapshot = dict(job)
+                    last_persist = now
+            if snapshot:
+                self._upsert_session(snapshot)
 
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    if self._stop_event.is_set():
-                        break
-                    line = raw_line.rstrip("\r\n")
-                    if not line.strip():
-                        continue
-
-                    now = time.time()
-                    elapsed = int(now - start_time)
-                    snapshot = None
-
-                    with self._lock:
-                        if not self._current_job or self._current_job["job_id"] != job_id:
-                            break
-                        job = self._current_job
-                        job["elapsed_seconds"] = elapsed
-                        job["logs"].append(line)
-                        if len(job["logs"]) > 400:
-                            job["logs"] = job["logs"][-400:]
-
-                        # 1. Parse live stage, progress, ETA, and iteration telemetry directly from ML stdout
-                        stages_arr = job.get("stages") or []
-                        stage_bands: Dict[int, Tuple[int, int]] = job.get("_stage_bands") or {}
-                        total_stages = max(1, len(stages_arr) or int(job.get("total_epochs") or 9))
-                        m_done = _RE_STAGE_DONE.match(line.strip())
-                        m_start = _RE_STAGE_START.match(line.strip())
-                        m_stage2_step = _RE_STAGE2_STEP.match(line)
-                        m_prog = _RE_PROGRESS.match(line.strip())
-                        m_iter = _RE_ITER_LOSS.match(line)
-                        m_final_loss = _RE_FINAL_ACTION_LOSS.search(line)
-
-                        def _compute_eta(cur_st: int, sub_frac: float = 0.0, ml_stage_eta: Optional[int] = None) -> int:
-                            rem = 0
-                            for s in stages_arr:
-                                sid = s["id"]
-                                if sid > cur_st and s["status"] == "pending":
-                                    rem += int(s.get("estimated_seconds") or 0)
-                                elif sid == cur_st:
-                                    if ml_stage_eta is not None:
-                                        rem += ml_stage_eta
-                                    else:
-                                        est = int(s.get("estimated_seconds") or 0)
-                                        rem += max(0, int(round(est * (1.0 - sub_frac))))
-                            return max(1, rem) if rem > 0 else 0
-
-                        if m_stage2_step and current_stage == 2:
-                            s_id = int(m_stage2_step.group(1))
-                            s_item = {
-                                "id": s_id,
-                                "action_query": m_stage2_step.group(2).strip(),
-                                "part": m_stage2_step.group(3).strip(),
-                                "count": 1,
-                            }
-                            existing = [s for s in job.get("steps", []) if s.get("id") != s_id]
-                            existing.append(s_item)
-                            existing.sort(key=lambda x: x["id"])
-                            job["steps"] = existing
-
-                        if m_start:
-                            st_num = int(m_start.group(1))
-                            current_stage = st_num
-                            if st_num == 2:
-                                job["steps"] = []
-                            for s in stages_arr:
-                                if s["id"] < st_num and s["status"] != "done":
-                                    s["status"] = "done"
-                                elif s["id"] == st_num:
-                                    s["status"] = "active"
-                                    s["sub_progress"] = 0
-                            st_obj = next((s for s in stages_arr if s["id"] == st_num), None)
-                            job["current_epoch"] = st_num
-                            job["stage_name"] = st_obj["title"] if st_obj else m_start.group(2).strip()
-                            job["stage_detail"] = st_obj["description"] if st_obj else f"Running {m_start.group(2).strip()}..."
-                            job["stage_eta_seconds"] = None
-                            b_start = stage_bands.get(st_num, (int((st_num / total_stages) * 100), 99))[0]
-                            job["progress_percent"] = max(job["progress_percent"], min(99, b_start))
-                            job["eta_seconds"] = _compute_eta(st_num, 0.0)
-                            if st_num >= 3:
-                                job["status"] = "evaluating" if st_num == 7 else "training"
-                        elif m_done:
-                            st_num = int(m_done.group(1))
-                            dur_s = round(float(m_done.group(3)), 1)
-                            for s in stages_arr:
-                                if s["id"] <= st_num:
-                                    s["status"] = "done"
-                                    if s["id"] == st_num:
-                                        s["duration_seconds"] = dur_s
-                                        s["sub_progress"] = 100
-                            next_st = min(total_stages - 1, st_num + 1)
-                            next_obj = next((s for s in stages_arr if s["id"] == next_st), None)
-                            job["current_epoch"] = min(total_stages, st_num + 1)
-                            if next_obj and st_num + 1 < total_stages:
-                                job["stage_name"] = next_obj["title"]
-                                job["stage_detail"] = f"Completed stage {st_num + 1}/{total_stages} in {dur_s:.1f}s"
-                            else:
-                                job["stage_name"] = m_done.group(2).strip()
-                            b_end = stage_bands.get(st_num, (0, int(((st_num + 1) / total_stages) * 100)))[1]
-                            job["progress_percent"] = max(job["progress_percent"], min(99, b_end))
-                            job["stage_eta_seconds"] = None
-                            job["eta_seconds"] = _compute_eta(st_num + 1, 0.0)
-                        elif m_prog:
-                            full_task = m_prog.group(1).strip()
-                            sub_eta = int(m_prog.group(2)) if m_prog.group(2) is not None else None
-                            sub_pct = float(m_prog.group(3)) if m_prog.group(3) is not None else None
-                            if full_task:
-                                pretty_task = full_task[0].upper() + full_task[1:]
-                                if sub_eta is not None:
-                                    pretty_task = f"{pretty_task} (~{sub_eta}s left)"
-                                if sub_pct is not None:
-                                    pretty_task = f"{pretty_task} ({int(sub_pct)}%)"
-                                job["stage_detail"] = pretty_task
-                            if sub_eta is not None:
-                                job["stage_eta_seconds"] = sub_eta
-                            if sub_pct is not None:
-                                frac = max(0.0, min(1.0, sub_pct / 100.0))
-                                st_obj = next((s for s in stages_arr if s["id"] == current_stage), None)
-                                if st_obj:
-                                    st_obj["sub_progress"] = int(round(sub_pct))
-                                b_start, b_end = stage_bands.get(
-                                    current_stage,
-                                    (int((current_stage / total_stages) * 100), int(((current_stage + 1) / total_stages) * 100)),
-                                )
-                                interp = int(round(b_start + frac * (b_end - b_start)))
-                                job["progress_percent"] = max(job["progress_percent"], min(99, interp))
-                                job["eta_seconds"] = _compute_eta(current_stage, frac, sub_eta)
-                            elif sub_eta is not None:
-                                job["eta_seconds"] = _compute_eta(current_stage, 0.0, sub_eta)
-                        elif m_iter:
-                            kind_tag = m_iter.group(1).upper()
-                            it_num = int(m_iter.group(2))
-                            if kind_tag in ("TCN", "LSTR"):
-                                job["model_kind"] = kind_tag
-                            loss_val = round(float(m_iter.group(3)), 4)
-                            job["train_loss"] = loss_val
-                            job["stage_detail"] = f"{kind_tag} iteration {it_num} · loss {loss_val:.3f}"
-                            b_start, b_end = stage_bands.get(current_stage, (34, 66))
-                            iter_frac = min(0.95, (it_num + 1) / 600.0)
-                            interp = int(round(b_start + iter_frac * (b_end - b_start)))
-                            job["progress_percent"] = max(job["progress_percent"], min(b_end, interp))
-                            st_obj = next((s for s in stages_arr if s["id"] == current_stage), None)
-                            if st_obj:
-                                st_obj["sub_progress"] = max(st_obj.get("sub_progress") or 0, int(round(iter_frac * 100)))
-                            job["eta_seconds"] = _compute_eta(current_stage, iter_frac)
-                            metric_step_idx += 1
-                            job["metrics_history"].append(
-                                {
-                                    "epoch": metric_step_idx,
-                                    "iter": it_num,
-                                    "label": f"{kind_tag} iter {it_num}",
-                                    "train_loss": loss_val,
-                                    "val_loss": None,
-                                    "accuracy": None,
-                                    "step_accuracy": None,
-                                    "timestamp": int(now),
-                                }
-                            )
-                        elif m_final_loss:
-                            loss_val = round(float(m_final_loss.group(1)), 4)
-                            job["train_loss"] = loss_val
-                            metric_step_idx += 1
-                            job["metrics_history"].append(
-                                {
-                                    "epoch": metric_step_idx,
-                                    "label": "final loss",
-                                    "train_loss": loss_val,
-                                    "val_loss": None,
-                                    "accuracy": None,
-                                    "step_accuracy": None,
-                                    "timestamp": int(now),
-                                }
-                            )
-
-                        if now - last_persist >= 1.5:
-                            snapshot = dict(job)
-                            last_persist = now
-
-                    if snapshot:
-                        self._upsert_session(snapshot)
-
-            return_code = proc.wait()
-            if self._stop_event.is_set():
+        def _on_sop(sop: Dict[str, Any]) -> None:
+            steps = (sop or {}).get("steps") or []
+            if not steps:
                 return
+            with self._lock:
+                if not self._current_job or self._current_job["job_id"] != job_id:
+                    return
+                self._current_job["steps"] = [
+                    {
+                        "id": s.get("id", idx + 1),
+                        "action_query": s.get("label") or f"Step {idx + 1}",
+                        "part": s.get("object") or "",
+                        "count": 1,
+                    }
+                    for idx, s in enumerate(steps)
+                ]
+
+        def _on_log(line: str) -> None:
+            if not line or not str(line).strip():
+                return
+            with self._lock:
+                if not self._current_job or self._current_job["job_id"] != job_id:
+                    return
+                job = self._current_job
+                job["elapsed_seconds"] = int(time.time() - start_time)
+                job["logs"].append(str(line).rstrip("\r\n"))
+                if len(job["logs"]) > 400:
+                    job["logs"] = job["logs"][-400:]
+
+        try:
+            ml_train = importlib.import_module("sop_sequence.train").train
+            result_data = ml_train(
+                input=video_path,
+                output_dir=str(output_dir),
+                weights=str(weights_path) if (weights_path and weights_path.is_file()) else None,
+                prompt=prompt,
+                name=model_name,
+                config=self.get_external_config_path(),
+                on_progress=_on_progress,
+                on_sop=_on_sop,
+                on_log=_on_log,
+                stop_event=self._stop_event,
+            ) or {}
 
             elapsed_total = round(time.time() - start_time, 1)
-            result_file = output_dir / "result.json"
-            result_data: Dict[str, Any] = {}
-            if result_file.is_file():
-                try:
-                    result_data = json.loads(result_file.read_text(encoding="utf-8"))
-                except Exception as e:
-                    logger.warning(f"Could not parse result.json: {e}")
+            status_val = result_data.get("status")
+            if status_val == "stopped" or self._stop_event.is_set():
+                stopped_snapshot = None
+                with self._lock:
+                    if self._current_job and self._current_job["job_id"] == job_id:
+                        job = self._current_job
+                        job["status"] = "stopped"
+                        job["eta_seconds"] = 0
+                        job["elapsed_seconds"] = int(round(result_data.get("elapsed_seconds") or elapsed_total))
+                        if result_data.get("error"):
+                            job["stage_detail"] = str(result_data["error"])
+                        stopped_snapshot = dict(job)
+                if stopped_snapshot:
+                    self._upsert_session(stopped_snapshot)
+                return
 
             final_snapshot = None
             with self._lock:
                 if self._current_job and self._current_job["job_id"] == job_id:
                     job = self._current_job
-                    if return_code == 0 and result_data.get("status") == "ok":
+                    if status_val == "ok":
                         step_checks = result_data.get("action_self_check_steps") or {}
                         total_s = len(step_checks)
                         ok_s = sum(1 for v in step_checks.values() if isinstance(v, dict) and v.get("status") == "COMPLETED")
@@ -940,7 +880,7 @@ class RealTrainingService:
                         except Exception as sync_err:
                             logger.warning(f"Auto-sync to sequence_train workspace failed: {sync_err}")
                     else:
-                        err_msg = result_data.get("error") or f"Training failed with exit code {return_code}"
+                        err_msg = result_data.get("error") or f"Training failed (exit code {result_data.get('exit_code')})"
                         for s in job.get("stages") or []:
                             if s["id"] == current_stage:
                                 s["status"] = "failed"
@@ -956,19 +896,17 @@ class RealTrainingService:
                 self._upsert_session(final_snapshot)
 
         except Exception as e:
-            logger.error(f"Training subprocess error in {job_id}: {e}", exc_info=True)
+            logger.error(f"Training error in {job_id}: {e}", exc_info=True)
             err_snapshot = None
             with self._lock:
                 if self._current_job and self._current_job["job_id"] == job_id:
                     self._current_job["status"] = "failed"
                     self._current_job["error"] = str(e)
-                    self._current_job["logs"].append(f"[{_format_ts_prefix()}] Subprocess error: {e}")
+                    self._current_job["logs"].append(f"[{_format_ts_prefix()}] Training error: {e}")
                     err_snapshot = dict(self._current_job)
             if err_snapshot:
                 self._upsert_session(err_snapshot)
         finally:
-            with self._lock:
-                self._proc = None
             app_state.exit_training()
 
     def deploy_model(self, job_id: str) -> Dict[str, Any]:

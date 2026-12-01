@@ -64,6 +64,7 @@ export function useInferenceLoop({
     if (isLive) {
       let ws: WebSocket | null = null;
       let isMounted = true;
+      let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
       const connectWs = () => {
         const wsUrl = getApiBaseUrl().replace('http', 'ws') + '/oak/inference/ws/live';
         ws = new WebSocket(wsUrl);
@@ -71,29 +72,34 @@ export function useInferenceLoop({
           try {
             const data = JSON.parse(event.data);
             if (!isMounted) return;
-            const resolvedModel = data.active_model || data.model_name;
+            const resolvedModel = data.model || data.status_bar?.model;
             if (resolvedModel && !useInferenceStore.getState().activeModel) {
               useInferenceStore.getState().setActiveModel(resolvedModel);
             }
             useInferenceStore.getState().setStats(data);
 
-            if (data.status === 'error' || data.status === 'stopped' || data.done) {
-              setIsRunning(false);
-              if (data.status === 'error') {
-                const errDetail = data.reasons?.join(', ') || data.error || data.message || 'Camera inference failed';
-                showToast('error', `Inference error: ${errDetail}`);
-                addLog(`Inference stopped on error: ${errDetail}`, 'error');
-              }
-              return;
+            const frameImage = data.frame_image || (typeof data.frame === 'string' ? data.frame : undefined);
+            if (frameImage && setLastCameraFrame) {
+              setLastCameraFrame(frameImage);
             }
 
-            if (data.frame && setLastCameraFrame) {
-              setLastCameraFrame(data.frame);
-            }
-            if (data.status !== 'queued' && data.status !== 'idle') {
-              setFps(data.metrics?.fps || data.fps || 0);
-              setFramesProcessed(data.frames_processed || 0);
-              setUptimeSeconds(Math.floor((data.frames_processed || 0) / (data.metrics?.fps || data.fps || 30)));
+            const rawStatus = String(data.status || '');
+            const lowerStatus = rawStatus.toLowerCase();
+            const isTerminal =
+              lowerStatus === 'error' ||
+              lowerStatus === 'stopped' ||
+              Boolean(data.done);
+
+            const frameCount = typeof data.frame === 'number' ? data.frame : data.frame_index;
+            if (lowerStatus !== 'queued' && lowerStatus !== 'idle') {
+              if (data.metrics?.fps != null || data.fps != null) {
+                setFps(data.metrics?.fps ?? data.fps ?? 0);
+              }
+              if (frameCount != null) {
+                setFramesProcessed(frameCount);
+                const effFps = data.metrics?.fps || data.fps || 30;
+                setUptimeSeconds(Math.floor(frameCount / effFps));
+              }
 
               if (data.video_width && data.video_height) {
                 setVideoDimensions({ width: data.video_width, height: data.video_height });
@@ -102,18 +108,38 @@ export function useInferenceLoop({
               const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
               const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
               const incomingDetections = mapDetections(data, vw, vh);
-              if (data.status !== "HAND" && !data.hand_detected) {
+              if (Array.isArray(data.detections) || isTerminal) {
                 setDetections(incomingDetections);
               }
+            }
+
+            if (isTerminal) {
+              setIsRunning(false);
+              if (lowerStatus === 'error') {
+                const errDetail = data.error || data.anomalies?.join(', ') || data.message || 'Camera inference failed';
+                showToast('error', `Inference error: ${errDetail}`);
+                addLog(`Inference stopped on error: ${errDetail}`, 'error');
+              } else if (data.done) {
+                const vText = data.verdict ? ` (${data.verdict})` : '';
+                showToast('success', `Camera inspection completed${vText}.`);
+                addLog(`Camera inspection completed${vText}.`, 'success');
+              }
+              return;
             }
           } catch (e) { }
         };
         ws.onclose = () => {
-          if (isMounted) setTimeout(connectWs, 2000);
+          if (isMounted) {
+            reconnectTimer = setTimeout(connectWs, 2000);
+          }
         };
       };
       connectWs();
-      return () => { isMounted = false; if (ws) ws.close(); };
+      return () => {
+        isMounted = false;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        if (ws) ws.close();
+      };
     }
 
     const sessionId = effectiveVideoSessionId as string;
@@ -147,26 +173,28 @@ export function useInferenceLoop({
         const data = await res.json();
         if (!isMounted) return;
 
-        const resolvedModel = data.active_model || data.model_name;
+        const resolvedModel = data.model || data.status_bar?.model;
         if (resolvedModel && !useInferenceStore.getState().activeModel) {
           useInferenceStore.getState().setActiveModel(resolvedModel);
         }
         useInferenceStore.getState().setStats(data);
 
-        if (data.status === 'error' || data.status === 'stopped' || data.done) {
+        const lowerStatus = String(data.status || '').toLowerCase();
+        if (lowerStatus === 'error' || lowerStatus === 'stopped' || data.done) {
           setIsRunning(false);
-          if (data.status === 'error') {
-            const errDetail = data.reasons?.join(', ') || data.error || data.message || 'Video inference failed';
+          if (lowerStatus === 'error') {
+            const errDetail = data.error || data.anomalies?.join(', ') || data.message || 'Video inference failed';
             showToast('error', `Inference failed: ${errDetail}`);
             addLog(`Inference failed: ${errDetail}`, 'anomaly');
           }
           return;
         }
 
-        if (data.status !== 'queued' && data.status !== 'idle') {
+        if (lowerStatus !== 'queued' && lowerStatus !== 'idle') {
           setFps(data.fps || 0);
-          setFramesProcessed(data.frames_processed || 0);
-          setUptimeSeconds(Math.floor((data.frames_processed || 0) / (data.fps || 30)));
+          const frameCount = typeof data.frame === 'number' ? data.frame : 0;
+          setFramesProcessed(frameCount);
+          setUptimeSeconds(Math.floor(frameCount / (data.fps || 30)));
 
           if (data.video_width && data.video_height) {
             setVideoDimensions({ width: data.video_width, height: data.video_height });
@@ -175,10 +203,7 @@ export function useInferenceLoop({
           const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
           const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
           const incomingDetections = mapDetections(data, vw, vh);
-
-          if (data.status !== "HAND" && !data.hand_detected) {
-            setDetections(incomingDetections);
-          }
+          setDetections(incomingDetections);
 
           if (data.status === 'completed') {
             setIsRunning(false);
@@ -264,7 +289,7 @@ export function useInferenceLoop({
         await startCameraPipeline();
         setIsStarting(false);
       } else {
-        // BUGFIX: this branch (plain uploaded-video / sample-pond "Start" after
+        // Clear local state up front on fresh video run.
         // a Stop) used to call startVideoInference() directly without clearing
         // any frontend state first. The backend now always begins a genuinely
         // fresh run (see start_run()/_reset_session_stats() server-side), but
@@ -286,8 +311,16 @@ export function useInferenceLoop({
   };
 
   const handleStopInference = async () => {
-
+    // Clear UI immediately so stop/reset feels instantaneous
     setIsRunning(false);
+    setIsStarting(false);
+    useInferenceStore.getState().setVideoLoading(false);
+    setFramesProcessed(0);
+    setFps(0);
+    setUptimeSeconds(0);
+    setDetections([]);
+    useInferenceStore.getState().resetStats();
+    resetBBoxCache();
 
     const sids = Array.from(new Set([videoSessionId, cameraRecordSessionId].filter(Boolean))) as string[];
 
@@ -303,14 +336,6 @@ export function useInferenceLoop({
     if (isCameraMode && !cameraRecordSessionId && !videoSessionId) {
       cameraService.stopLiveInference().catch(() => { });
     }
-
-    // Full reset: clear all frontend state so UI is ready for a new inference
-    setFramesProcessed(0);
-    setFps(0);
-    setUptimeSeconds(0);
-    setDetections([]);
-    useInferenceStore.getState().resetStats();
-    resetBBoxCache();
 
     showToast('info', 'Inference stopped • Ready for new inference');
     addLog('Inference stopped • Canvas, detections, and cards cleared.', 'info');
@@ -387,7 +412,7 @@ export function useInferenceLoop({
   const handleResumeInference = (startVideoInference: (customSessionId?: string) => Promise<void>) => {
     const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
 
-    if (sourceType === 'uploaded-video' || sourceType === 'sample-pond') {
+    if (sourceType === 'uploaded-video') {
       // BUGFIX: same stale-overlay issue as handleToggleRunning's start
       // branch -- this path skipped clearing frontend state entirely.
 

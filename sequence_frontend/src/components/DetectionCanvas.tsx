@@ -151,7 +151,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
 
   const backendStats = useInferenceStore((state) => state.stats);
 
-  const isVideoSource = sourceType === 'uploaded-video' || sourceType === 'sample-pond';
+  const isVideoSource = sourceType === 'uploaded-video';
   const isCameraSource = sourceType === 'oak-camera' || sourceType === 'webcam';
   const hasCameraRecording = isCameraSource && Boolean(cameraRecordSessionId);
   const hasActiveVideo = isVideoSource && !!customVideoUrl;
@@ -165,7 +165,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     }
   }, [isRunning, isCameraSource, isStreaming]);
 
-  const effectiveFramesProcessed = framesProcessed || backendStats?.frames_processed || 0;
+  const effectiveFramesProcessed = framesProcessed || (typeof backendStats?.frame === 'number' ? backendStats.frame : 0);
   const hasInferenceResult = (effectiveFramesProcessed > 0 || detections.length > 0) && detections.length > 0;
 
   const hasDetections = Boolean(
@@ -173,12 +173,15 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     (backendStats?.detections && backendStats.detections.length > 0)
   );
 
-  // Reset overlay state whenever inference stops so new runs start with the overlay
+  // Reset overlay state whenever inference stops or video is cleared so new runs start cleanly
   useEffect(() => {
-    if (!isRunning) {
+    if (!isRunning || !videoSessionId) {
       setIsFirstFrameLoaded(false);
     }
-  }, [isRunning, videoSessionId, cameraRecordSessionId]);
+    if (!hasActiveVideo && !hasCameraRecording) {
+      setVideoAspect(null);
+    }
+  }, [isRunning, videoSessionId, cameraRecordSessionId, hasActiveVideo, hasCameraRecording]);
 
   // Keep "Inference is Running..." visible until initial detections arrive, then reveal the frame!
   useEffect(() => {
@@ -206,11 +209,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     Boolean(isCameraSource && !hasCameraRecording && isCameraConnected && cameraStartingState !== 'ready') ||
     Boolean((isVideoSource || hasCameraRecording) && (hasActiveVideo || hasCameraRecording) && isRunning && !isFirstFrameLoaded);
 
-  const isHandPresent =
-    backendStats?.status === 'HAND' ||
-    backendStats?.hand_detected === true ||
-    anomalyStatus?.message?.includes('HAND') ||
-    detections.some((d) => d.species.toLowerCase() === 'hand' || d.handDetected === true);
+  const isHandPresent = detections.some((d) => d.species.toLowerCase() === 'hand');
 
   const isSceneAnomaly = anomalyStatus?.isAnomaly === true;
 
@@ -268,7 +267,11 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
 
   useEffect(() => {
     setStreamError(false);
-  }, [effectiveVideoUrl, streamCacheBuster, isRunning, sourceType]);
+    if (!hasActiveVideo && retryTimeoutRef.current) {
+      clearTimeout(retryTimeoutRef.current);
+      retryTimeoutRef.current = null;
+    }
+  }, [effectiveVideoUrl, streamCacheBuster, isRunning, sourceType, hasActiveVideo]);
 
   const activeLastFrame = isCameraSource ? lastCameraFrame : lastVideoFrame;
   const fallbackLastFrameUrl = !isRunning && isVideoSource && videoSessionId
@@ -328,13 +331,13 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
 
   // Once backend starts processing frames or detections arrive, mark first frame loaded immediately
   useEffect(() => {
-    if ((backendStats?.frames_processed && backendStats.frames_processed > 0) || detections.length > 0) {
+    if ((typeof backendStats?.frame === 'number' && backendStats.frame > 0) || detections.length > 0) {
       setIsFirstFrameLoaded(true);
     }
     if (backendStats?.video_width && backendStats?.video_height) {
       setVideoAspect(backendStats.video_width / backendStats.video_height);
     }
-  }, [backendStats?.frames_processed, backendStats?.video_width, backendStats?.video_height, detections.length]);
+  }, [backendStats?.frame, backendStats?.video_width, backendStats?.video_height, detections.length]);
 
   // Video autoplay behavior for local preview
   useEffect(() => {

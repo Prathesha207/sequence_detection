@@ -1,4 +1,5 @@
 
+import multiprocessing
 import os
 import sys
 import uvicorn
@@ -78,6 +79,7 @@ def setup_db():
     print(f"[BOOTSTRAP] Fresh user database initialized at {dst_db}")
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
 
     setup_db()
 

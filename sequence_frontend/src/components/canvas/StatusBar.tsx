@@ -16,17 +16,27 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const stats = useInferenceStore((state) => state.stats);
 
   const displayFps = fps > 0 ? fps : (stats.fps || 0);
-  const sequence = stats.sequence || [];
-  const doing = stats.doing;
+  const mlSeq = Array.isArray(stats.sequence) ? stats.sequence : [];
   const steps = stats.steps || [];
-  const totalSteps = stats.total_steps || (steps.length > 0 ? steps.length : 5);
-  const doneCount = sequence.length > 0 ? sequence.length : stats.steps_done_count || 0;
-  const progressPercent = Math.min(100, Math.round((doneCount / totalSteps) * 100));
+  const statusBar = stats.status_bar;
+  const totalSteps = statusBar?.steps_total ?? stats.steps_total ?? steps.length;
+  const doneCount = statusBar?.steps_done ?? stats.steps_done ?? (Array.isArray(stats.order_done) ? stats.order_done.length : 0);
+  const progressPercent = totalSteps > 0 ? Math.min(100, Math.round((doneCount / totalSteps) * 100)) : 0;
 
-  const isAnomaly = stats.is_anomaly_frame || stats.status === 'ANOMALY';
-  const isWarming = stats.status === 'WARMING';
-  const doingStepObj = steps.find((s) => s.id === doing);
-  const doingLabel = doingStepObj ? doingStepObj.label : doing ? `Step ${doing}` : 'Awaiting start';
+  const mlStatus = String(stats.verdict || statusBar?.status || stats.state || stats.status || '');
+  const isAnomaly = mlStatus === 'OUT OF ORDER' || mlStatus === 'ANOMALY' || stats.verdict === 'ANOMALY';
+  const isWarning = mlStatus === 'UNCERTAIN' || mlStatus === 'STEP IN PROGRESS';
+  const activeSeqItem = mlSeq.find(
+    (s): s is Exclude<typeof s, number> =>
+      typeof s === 'object' && s !== null && (s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning')
+  );
+  const activeStepObj = steps.find(
+    (s) => s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning' || s.status === 'doing' || s.status === 'confirming'
+  );
+  const doing = activeSeqItem ? Number(activeSeqItem.step) : activeStepObj ? Number(activeStepObj.step ?? activeStepObj.id) : null;
+  const doingLabel = activeSeqItem?.label || activeStepObj?.label || (mlStatus && mlStatus !== 'IDLE' ? mlStatus : '—');
+  const frameCount = typeof stats.frame === 'number' ? stats.frame : 0;
+  const latencyMs = Math.round(Number(stats.frame_ms ?? 0));
 
   return (
     <div className="absolute bottom-3 left-1/2 transform -translate-x-1/2 z-30 pointer-events-auto animate-in fade-in slide-in-from-bottom-2 duration-300 max-w-[calc(100%-24px)] w-auto">
@@ -73,34 +83,34 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         {/* Status Badge */}
         <div className="flex items-center gap-1.5">
           <span
-            className={`px-2.5 py-1 rounded-lg text-xs font-black tracking-wide uppercase ${
+            className={`px-2.5 py-1 rounded-lg text-xs font-black tracking-wide uppercase border ${
               isAnomaly
-                ? 'bg-[var(--status-bad-bg)] text-[var(--status-bad-text)] border border-[var(--status-bad)]'
-                : isWarming
-                ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn-text)] border border-[var(--status-warn)]'
-                : 'bg-[var(--status-ok-bg)] text-[var(--status-ok-text)] border border-[var(--status-ok)]'
+                ? 'bg-[var(--status-bad-bg)] text-[var(--status-bad-text)] border-[var(--status-bad)]'
+                : isWarning
+                ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn-text)] border-[var(--status-warn)]'
+                : 'bg-[var(--status-ok-bg)] text-[var(--status-ok-text)] border-[var(--status-ok)]'
             }`}
           >
-            {isAnomaly ? 'ANOMALY' : isWarming ? 'WARMING' : 'NORMAL'}
+            {mlStatus || 'IDLE'}
           </span>
         </div>
 
-        {/* Telemetry Metrics: FPS in theme color, Latency, Frames */}
+        {/* Telemetry Metrics */}
         <div className="h-6 w-[1px] bg-[var(--border-color)]" />
         <div className="flex items-center gap-3 text-xs font-mono">
           <div className="flex items-center gap-1 text-[var(--text-secondary)]">
             <Activity className="w-3.5 h-3.5 text-[var(--accent-main)]" />
-            <span className="font-bold text-[var(--accent-main)]">{displayFps > 0 ? displayFps.toFixed(1) : (stats.fps || 0).toFixed(1)}</span>
+            <span className="font-bold text-[var(--accent-main)]">{displayFps > 0 ? displayFps.toFixed(1) : '0.0'}</span>
             <span className="text-[10px] text-[var(--text-muted)]">FPS</span>
           </div>
 
           <div className="flex items-center gap-1 text-[var(--text-secondary)]">
-            <span className="font-bold">{Math.round(stats.latency_ms || stats.metrics?.latency_ms || (displayFps > 0 ? 1000 / displayFps : 32))}</span>
+            <span className="font-bold">{latencyMs}</span>
             <span className="text-[10px] text-[var(--text-muted)]">ms</span>
           </div>
 
           <div className="hidden sm:flex items-center gap-1 text-[var(--text-secondary)]">
-            <span className="font-bold">#{stats.frames_processed || 0}</span>
+            <span className="font-bold">#{frameCount}</span>
             <span className="text-[10px] text-[var(--text-muted)]">frames</span>
           </div>
         </div>

@@ -1,27 +1,27 @@
 """
-sequence_inference.py - Lean ML Orchestrator for SOP Sequence Detection.
-Coordinates GPU model lifecycle, session mutual exclusion, and frame dispatch to sop_inference.
-Returns ONLY what the ML models (SOPMonitor / TCN / Action Matcher) actually produce.
+sequence_inference.py - Lean ML Orchestrator for SOP Sequence Detection (sop_sequence 1.0.7).
+Delegates all inference to `sop_sequence.infer.run()` / `release()` for both camera frame streams
+and video files, passing ML results straight through without hardcoded business logic.
 """
 from __future__ import annotations
 
 import contextlib
 import dataclasses
-import importlib
 import json
 import logging
 import math
 import os
-import shutil
-import sys
+import queue
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import cv2
 import numpy as np
+import sop_sequence as ss
+from sop_sequence import infer as pkg_infer
 
 try:
     from app.core.logger import setup_logger
@@ -32,15 +32,25 @@ except Exception:
 __all__ = [
     "SequenceInferenceError", "SequenceModelError", "SequenceBusyError",
     "SequenceConfig", "configure", "get_config", "prepare_environment", "set_data_home",
-    "list_models", "resolve_model_name", "preflight", "model_steps",
+    "import_infer", "list_models", "resolve_model_name", "preflight", "model_steps",
     "SequenceEngine", "SequenceSession", "FrameResult", "FinalResult",
-    "get_engine", "set_engine", "preload", "shutdown", "merge_final", "blank_stats",
-    "draw_final",
+    "get_engine", "set_engine", "preload", "shutdown", "merge_final", "draw_final",
 ]
 
-class SequenceInferenceError(RuntimeError): pass
-class SequenceModelError(SequenceInferenceError): pass
-class SequenceBusyError(SequenceInferenceError): pass
+_FRAME_END = object()
+
+
+class SequenceInferenceError(RuntimeError):
+    pass
+
+
+class SequenceModelError(SequenceInferenceError):
+    pass
+
+
+class SequenceBusyError(SequenceInferenceError):
+    pass
+
 
 @dataclass
 class SequenceConfig:
@@ -48,44 +58,43 @@ class SequenceConfig:
     data_home: Optional[str] = None
     save_results: bool = False
     out_dir: Optional[str] = None
-    check_every_s: float = 0.5
+    check_every_s: Optional[float] = None
     stale_session_s: float = 300.0
     stream_annotated: bool = os.environ.get("SOP_STREAM_ANNOTATED", "0") == "1"
 
+
 _config = SequenceConfig()
+_env_lock, _env_info = threading.Lock(), None
+_engine: Optional[SequenceEngine] = None
+_engine_lock = threading.Lock()
+
 
 def configure(**kw) -> SequenceConfig:
     for k, v in kw.items():
-        if hasattr(_config, k): setattr(_config, k, v)
+        if hasattr(_config, k):
+            setattr(_config, k, v)
     return _config
 
-def get_config() -> SequenceConfig: return _config
 
-_env_lock, _env_info, _infer_mod = threading.Lock(), None, None
+def get_config() -> SequenceConfig:
+    return _config
+
+
+def _torch():
+    try:
+        import torch
+        return torch
+    except ImportError:
+        return None
+
 
 def _find_wheel_data_dir() -> Optional[Path]:
-    """Finds the data directory packaged inside the installed sop_sequence or sop_inference wheel."""
-    try:
-        import importlib.util
-        for pkg, sub in (("sop_sequence", None), ("sop_inference", "_data")):
-            spec = importlib.util.find_spec(pkg)
-            if spec and spec.submodule_search_locations:
-                for loc in spec.submodule_search_locations:
-                    data_path = Path(loc) / sub if sub else Path(loc)
-                    if (data_path / "models.json").is_file():
-                        return data_path.resolve()
-    except Exception:
-        pass
-    return None
+    """Return installed sop_sequence wheel package folder."""
+    p = Path(ss.data_folder).resolve()
+    return p if (p / "models.json").is_file() else None
 
-# Set default SOP_MONITOR_HOME from installed wheel package
-if not os.environ.get("SOP_MONITOR_HOME"):
-    wheel_data = _find_wheel_data_dir()
-    if wheel_data:
-        os.environ["SOP_MONITOR_HOME"] = str(wheel_data)
 
 def _read_saved_workspace_from_db() -> Optional[Path]:
-    """Check SQLite training_settings for a saved unified sequence_train folder."""
     try:
         from app.core.database import SessionLocal
         from app.models.training_model import TrainingSetting
@@ -111,94 +120,70 @@ def prepare_environment() -> Dict[str, Any]:
             return _env_info
         saved_ws = None if _config.data_home else _read_saved_workspace_from_db()
         explicit = _config.data_home or (str(saved_ws) if saved_ws else None) or os.environ.get("SOP_MONITOR_HOME")
-        if explicit:
-            home = Path(explicit).expanduser().resolve()
-        else:
-            wheel_data = _find_wheel_data_dir()
-            home = wheel_data if wheel_data else (Path.home() / "SOP_Inference").resolve()
+        home = Path(explicit).expanduser().resolve() if explicit else (
+            _find_wheel_data_dir() or (Path.home() / "SOP_Inference").resolve()
+        )
         try:
             home.mkdir(parents=True, exist_ok=True)
         except Exception:
             pass
-        os.environ["SOP_MONITOR_HOME"] = str(home)
         _env_info = {"home": str(home)}
-        logger.info(f"[SEQ] Data folder (wheel): {home}")
+        logger.info(f"[SEQ] Workspace home: {home}")
         return _env_info
 
 
+def _home() -> Path:
+    return Path(prepare_environment()["home"])
+
+
+def _default_out_dir(workspace_home: Path) -> str:
+    if _config.out_dir:
+        return _config.out_dir
+    try:
+        from app.core.app_paths import get_inference_base_dir
+        return str(get_inference_base_dir())
+    except Exception:
+        out_dir = (workspace_home.parent / "sequence_inference").resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return str(out_dir)
+
+
 def set_data_home(new_home: Optional[str]) -> Dict[str, Any]:
-    """Switch active SOP_MONITOR_HOME (and reload infer module if idle) for unified training + inference."""
-    global _env_info, _infer_mod
+    global _env_info
     with _env_lock:
         target = str(Path(new_home).expanduser().resolve()) if new_home else None
         _config.data_home = target
-        if target:
-            os.environ["SOP_MONITOR_HOME"] = target
-        else:
-            os.environ.pop("SOP_MONITOR_HOME", None)
         _env_info = None
-
     info = prepare_environment()
-    if _infer_mod is not None and _engine is not None and _engine.active_session_id is None:
+    if _engine is not None and _engine.active_session_id is None:
         try:
             _engine.close()
-            importlib.reload(_infer_mod)
-            logger.info(f"[SEQ] Reloaded inference engine for workspace: {info['home']}")
         except Exception as e:
-            logger.warning(f"[SEQ] Deferred inference reload for {info['home']}: {e}")
+            logger.warning(f"[SEQ] Reset engine for {info['home']}: {e}")
     return info
 
-def import_infer():
-    global _infer_mod
-    if _infer_mod is not None:
-        return _infer_mod
+
+def import_infer(model_root: Optional[Path] = None):
+    """Return the installed sop_sequence.infer module after verifying a valid model package exists."""
     prepare_environment()
-
-    for name in [
-        os.environ.get("SOP_INFER_MODULE"),
-        "sop_sequence.inference.infer",
-        "sop_inference.infer",
-        "sop_inference",
-    ]:
-        if not name:
-            continue
-        try:
-            mod = importlib.import_module(name)
-            if hasattr(mod, "SOPMonitor"):
-                _infer_mod = mod
-                logger.info(f"[SEQ] ML wheel package loaded from: {getattr(mod, '__file__', name)}")
-                return mod
-        except Exception as err:
-            logger.warning(f"[SEQ] Failed importing {name}: {err}")
-            continue
-    raise SequenceModelError("Cannot import SOPMonitor. Ensure sop_sequence / sop_inference wheel is installed.")
-
-def _torch():
-    try:
-        import torch; return torch
-    except ImportError: return None
-
-def _home() -> Path: return Path(prepare_environment()["home"])
+    for cand in [Path(p).resolve() for p in (model_root, _home(), ss.data_folder) if p]:
+        if (cand / "models.json").is_file() and (cand / "trained").is_dir():
+            return pkg_infer
+    raise SequenceModelError("No valid model package (models.json + trained/) found for sop_sequence.infer")
 
 
 def _wheel_pretrained_names(wheel_dir: Path) -> Optional[set]:
-    """Read package dist-info RECORD so only genuine packaged .whl models are treated as pre-trained."""
     try:
-        pkg_name = wheel_dir.name
-        sp_dir = wheel_dir.parent
-        prefix = f"{pkg_name}/trained/"
-        if pkg_name == "_data":
-            sp_dir = wheel_dir.parent.parent
-            prefix = f"{wheel_dir.parent.name}/_data/trained/"
-        for rec in sorted(sp_dir.glob("sop_*.dist-info/RECORD")):
-            names = set()
-            for line in rec.read_text(encoding="utf-8", errors="ignore").splitlines():
-                rel = line.split(",", 1)[0].replace("\\", "/")
-                if rel.startswith(prefix) and rel.endswith("/model.json"):
-                    rest = rel[len(prefix):]
-                    parts = rest.split("/")
-                    if len(parts) == 2 and parts[0]:
-                        names.add(parts[0])
+        pkg = wheel_dir.name
+        sp = wheel_dir.parent.parent if pkg == "_data" else wheel_dir.parent
+        prefix = f"{wheel_dir.parent.name}/_data/trained/" if pkg == "_data" else f"{pkg}/trained/"
+        for rec in sorted(sp.glob("sop_*.dist-info/RECORD")):
+            names = {
+                rel[len(prefix):].split("/")[0]
+                for line in rec.read_text(encoding="utf-8", errors="ignore").splitlines()
+                for rel in [line.split(",", 1)[0].replace("\\", "/")]
+                if rel.startswith(prefix) and rel.endswith("/model.json") and len(rel[len(prefix):].split("/")) == 2
+            }
             if names:
                 return names
     except Exception:
@@ -206,20 +191,13 @@ def _wheel_pretrained_names(wheel_dir: Path) -> Optional[set]:
     return None
 
 
-def _read_model_dir_entries(
-    trained_dir: Path,
-    active: Optional[str],
-    source: str,
-    allowed_names: Optional[set] = None,
-) -> List[Dict[str, Any]]:
+def _read_model_dir_entries(trained_dir: Path, active: Optional[str], source: str,
+                            allowed_names: Optional[set] = None) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     if not trained_dir.is_dir():
         return out
-    is_pretrained = source == "wheel"
     for p in sorted(trained_dir.iterdir()):
-        if not p.is_dir():
-            continue
-        if allowed_names is not None and p.name not in allowed_names:
+        if not p.is_dir() or (allowed_names is not None and p.name not in allowed_names):
             continue
         f = p / "model.json"
         if not f.is_file() or not (p / "temporal.pt").is_file():
@@ -227,110 +205,19 @@ def _read_model_dir_entries(
         try:
             m = json.loads(f.read_text(encoding="utf-8"))
             out.append({
-                "name": p.name,
-                "trained_at": m.get("trained_at", ""),
+                "name": p.name, "trained_at": m.get("trained_at", ""),
                 "steps": len((m.get("spec") or {}).get("steps") or []),
-                "fps": m.get("fps"),
-                "detectors": m.get("detectors") or [],
+                "fps": m.get("fps"), "detectors": m.get("detectors") or [],
                 "has_action_model": (p / "action_matcher.pt").is_file(),
-                "active": p.name == active,
-                "source": source,
-                "is_pretrained": is_pretrained,
+                "active": p.name == active, "source": source, "is_pretrained": source == "wheel",
             })
         except Exception as e:
-            out.append({
-                "name": p.name,
-                "error": str(e),
-                "active": False,
-                "source": source,
-                "is_pretrained": is_pretrained,
-            })
+            out.append({"name": p.name, "error": str(e), "active": False,
+                        "source": source, "is_pretrained": source == "wheel"})
     return out
 
 
 def _resolve_model_root(name: str, home: Optional[Path] = None) -> Tuple[Path, str]:
-    """Return (root_dir, source) where trained/<name>/model.json resides (workspace first, then wheel)."""
-    home = Path(home) if home else _home()
-    if (home / "trained" / name / "model.json").is_file():
-        return home, "workspace"
-    wheel = _find_wheel_data_dir()
-    if wheel and (wheel / "trained" / name / "model.json").is_file():
-        allowed = _wheel_pretrained_names(wheel)
-        if allowed is None or name in allowed:
-            return wheel, "wheel"
-    return home, "workspace"
-
-
-
-def _wheel_pretrained_names(wheel_dir: Path) -> Optional[set]:
-    """Read package dist-info RECORD so only genuine packaged .whl models are treated as pre-trained."""
-    try:
-        pkg_name = wheel_dir.name
-        sp_dir = wheel_dir.parent
-        prefix = f"{pkg_name}/trained/"
-        if pkg_name == "_data":
-            sp_dir = wheel_dir.parent.parent
-            prefix = f"{wheel_dir.parent.name}/_data/trained/"
-        for rec in sorted(sp_dir.glob("sop_*.dist-info/RECORD")):
-            names = set()
-            for line in rec.read_text(encoding="utf-8", errors="ignore").splitlines():
-                rel = line.split(",", 1)[0].replace("\\", "/")
-                if rel.startswith(prefix) and rel.endswith("/model.json"):
-                    rest = rel[len(prefix):]
-                    parts = rest.split("/")
-                    if len(parts) == 2 and parts[0]:
-                        names.add(parts[0])
-            if names:
-                return names
-    except Exception:
-        pass
-    return None
-
-
-def _read_model_dir_entries(
-    trained_dir: Path,
-    active: Optional[str],
-    source: str,
-    allowed_names: Optional[set] = None,
-) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
-    if not trained_dir.is_dir():
-        return out
-    is_pretrained = source == "wheel"
-    for p in sorted(trained_dir.iterdir()):
-        if not p.is_dir():
-            continue
-        if allowed_names is not None and p.name not in allowed_names:
-            continue
-        f = p / "model.json"
-        if not f.is_file() or not (p / "temporal.pt").is_file():
-            continue
-        try:
-            m = json.loads(f.read_text(encoding="utf-8"))
-            out.append({
-                "name": p.name,
-                "trained_at": m.get("trained_at", ""),
-                "steps": len((m.get("spec") or {}).get("steps") or []),
-                "fps": m.get("fps"),
-                "detectors": m.get("detectors") or [],
-                "has_action_model": (p / "action_matcher.pt").is_file(),
-                "active": p.name == active,
-                "source": source,
-                "is_pretrained": is_pretrained,
-            })
-        except Exception as e:
-            out.append({
-                "name": p.name,
-                "error": str(e),
-                "active": False,
-                "source": source,
-                "is_pretrained": is_pretrained,
-            })
-    return out
-
-
-def _resolve_model_root(name: str, home: Optional[Path] = None) -> Tuple[Path, str]:
-    """Return (root_dir, source) where trained/<name>/model.json resides (workspace first, then wheel)."""
     home = Path(home) if home else _home()
     if (home / "trained" / name / "model.json").is_file():
         return home, "workspace"
@@ -345,524 +232,560 @@ def _resolve_model_root(name: str, home: Optional[Path] = None) -> Tuple[Path, s
 def list_models(home: Optional[Path] = None) -> List[Dict[str, Any]]:
     home = Path(home) if home else _home()
     wheel = _find_wheel_data_dir()
-
-    act_file = home / "trained" / "active_model.txt"
-    wheel_act_file = (wheel / "trained" / "active_model.txt") if wheel else None
-    active = act_file.read_text(encoding="utf-8").strip() if act_file.is_file() else None
-    if not active and wheel_act_file and wheel_act_file.is_file():
-        active = wheel_act_file.read_text(encoding="utf-8").strip()
-
-    ws_models = _read_model_dir_entries(home / "trained", active, "workspace")
-    ws_models.sort(key=lambda m: m.get("trained_at", ""), reverse=True)
-    seen = {m["name"] for m in ws_models}
-
-    wheel_models: List[Dict[str, Any]] = []
+    act = next((f.read_text(encoding="utf-8").strip()
+                for f in (home / "trained" / "active_model.txt",
+                          (wheel / "trained" / "active_model.txt") if wheel else None)
+                if f and f.is_file()), None)
+    ws = sorted(_read_model_dir_entries(home / "trained", act, "workspace"),
+                key=lambda m: m.get("trained_at", ""), reverse=True)
+    seen = {m["name"] for m in ws}
+    whl: List[Dict[str, Any]] = []
     if wheel and wheel.resolve() != home.resolve():
-        allowed_wheel = _wheel_pretrained_names(wheel)
-        for m in _read_model_dir_entries(wheel / "trained", active, "wheel", allowed_names=allowed_wheel):
-            if m["name"] not in seen:
-                wheel_models.append(m)
-        wheel_models.sort(key=lambda m: m.get("trained_at", ""), reverse=True)
-
-    return ws_models + wheel_models
+        whl = sorted([m for m in _read_model_dir_entries(wheel / "trained", act, "wheel", _wheel_pretrained_names(wheel))
+                      if m["name"] not in seen], key=lambda m: m.get("trained_at", ""), reverse=True)
+    return ws + whl
 
 
 def resolve_model_name(requested: Optional[str] = None, home: Optional[Path] = None) -> str:
     home = Path(home) if home else _home()
-    models = [m for m in list_models(home) if "error" not in m]
-    if not models: raise SequenceModelError(f"No trained models in {home / 'trained'}")
-    names = [m["name"] for m in models]
+    names = [m["name"] for m in list_models(home) if "error" not in m]
+    if not names:
+        raise SequenceModelError(f"No trained models in {home / 'trained'}")
     want = (requested or os.environ.get("SOP_MODEL_NAME") or _config.model_name or "").strip()
     if want:
-        if want in names: return want
         low = {n.lower(): n for n in names}
-        if want.lower() in low: return low[want.lower()]
-        pref = [n for n in names if n.lower().startswith(want.lower())]
-        if pref: return pref[0]
+        match = want if want in names else low.get(want.lower()) or next(
+            (n for n in names if n.lower().startswith(want.lower())), None
+        )
+        if match:
+            return match
         raise SequenceModelError(f"Model '{want}' not found. Available: {', '.join(names)}")
-    act_file = home / "trained" / "active_model.txt"
-    if act_file.is_file():
-        act = act_file.read_text(encoding="utf-8").strip()
-        if act in names: return act
-    wheel = _find_wheel_data_dir()
-    if wheel and (wheel / "trained" / "active_model.txt").is_file():
-        w_act = (wheel / "trained" / "active_model.txt").read_text(encoding="utf-8").strip()
-        if w_act in names: return w_act
+    for f in (home / "trained" / "active_model.txt",
+              ((_find_wheel_data_dir() or home) / "trained" / "active_model.txt")):
+        if f.is_file():
+            act = f.read_text(encoding="utf-8").strip()
+            if act in names:
+                return act
     return names[0]
 
 
 def model_steps(name: Optional[str] = None, home: Optional[Path] = None) -> List[Dict[str, Any]]:
-    home = Path(home) if home else _home()
     name = resolve_model_name(name, home)
     root, _ = _resolve_model_root(name, home)
     m = json.loads((root / "trained" / name / "model.json").read_text(encoding="utf-8"))
-    return [{"step": s["id"], "label": s.get("action_query") or s.get("text") or f"step {s['id']}"}
+    return [{"step": s["id"], "label": s.get("action_query") or s.get("text") or ""}
             for s in (m.get("spec") or {}).get("steps") or []]
 
 
 def preflight(name: Optional[str] = None, home: Optional[Path] = None) -> Dict[str, Any]:
-    home = Path(home) if home else _home()
     name = resolve_model_name(name, home)
     root, source = _resolve_model_root(name, home)
-    d = root / "trained" / name
-    problems = [f"{name}/{f} is missing" for f in ("model.json", "temporal.pt") if not (d / f).is_file()]
+    problems = [f"{name}/{f} is missing" for f in ("model.json", "temporal.pt")
+                if not (root / "trained" / name / f).is_file()]
     return {"ok": not problems, "model": name, "source": source, "problems": problems}
 
+
 def _clean(o: Any) -> Any:
-    if isinstance(o, dict): return {str(k): _clean(v) for k, v in o.items()}
-    if isinstance(o, (list, tuple, set)): return [_clean(v) for v in o]
-    if isinstance(o, np.generic): return _clean(o.item())
-    if isinstance(o, np.ndarray): return _clean(o.tolist())
-    if isinstance(o, float): return o if math.isfinite(o) else None
-    if dataclasses.is_dataclass(o) and not isinstance(o, type): return _clean(dataclasses.asdict(o))
+    if isinstance(o, dict):
+        return {str(k): _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple, set)):
+        return [_clean(v) for v in o]
+    if isinstance(o, np.generic):
+        return _clean(o.item())
+    if isinstance(o, np.ndarray):
+        return _clean(o.tolist())
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if dataclasses.is_dataclass(o) and not isinstance(o, type):
+        return _clean(dataclasses.asdict(o))
     return o
+
 
 @dataclass
 class FrameResult:
     stats: Dict[str, Any]
     status: Any
     frame_size: Tuple[int, int] = (0, 0)
+    annotated_bgr: Optional[np.ndarray] = None
+
 
 @dataclass
 class FinalResult:
     stats: Dict[str, Any]
     raw: Any = None
 
-def blank_stats(session_id: str = "", filename: Optional[str] = None, kind: str = "video",
-                model_name: Optional[str] = None, steps: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Clean initial state before first frame: only true ML sequence keys."""
-    steps = steps or []
-    total = len(steps)
-    return {
-        "session_id": session_id, "filename": filename, "kind": kind, "model_name": model_name,
-        "state": "IDLE", "status": "queued", "frame": 0, "frames_processed": 0, "t": 0.0,
-        "sequence": [], "steps_done": [], "doing": [], "taken": [], "pending": {}, "warnings": {}, "taken_back": [],
-        "steps": [{"step": s["step"], "label": s.get("label", f"Step {s['step']}"), "status": "waiting",
-                   "t": None, "took": None, "detected": None, "in_order": None} for s in steps],
-        "total_steps": total, "steps_done_count": 0, "steps_progress": 0.0,
-        "is_anomaly_frame": False, "is_order_warning": False, "record": False,
-        "events": [], "detections": [],
-        "fps": 0.0, "latency_ms": 0.0, "stage_ms": {}, "model_frame": False, "final": False, "verdict": None,
-    }
 
 def merge_final(stats: Dict[str, Any], final: FinalResult) -> Dict[str, Any]:
-    """Attaches final inspection verdict directly from the ML."""
-    stats.update(final.stats)
-    stats["final"] = True
     verdict = final.stats.get("verdict")
-    stats["verdict"] = verdict
-    stats["status"] = verdict or stats.get("status")
-    stats["doing"] = []
-    stats["pending"] = {}
-    stats["warnings"] = {}
-    stats["taken"] = []
-    stats["is_order_warning"] = False
-    stats["is_anomaly_frame"] = verdict == "ANOMALY"
-    if verdict in ("NORMAL", "ANOMALY", "UNCERTAIN"):
-        stats["state"] = "OUT OF ORDER" if verdict == "ANOMALY" else verdict
-    return _clean(stats)
+    merged = _clean({
+        **stats,
+        **final.stats,
+        "final": True,
+        "verdict": verdict,
+        "state": verdict,
+        "status": verdict or stats.get("status"),
+        "status_color": (final.stats.get("status_bar") or {}).get("color"),
+    })
+    stats.clear()
+    stats.update(merged)
+    return stats
+
 
 def draw_final(frame_bgr: np.ndarray, final: FinalResult) -> np.ndarray:
-    """Renders a clean verdict banner on the final video frame."""
+    """Render a clean verdict banner on frame_bgr directly from ML's FinalResult dict."""
     img = frame_bgr.copy()
+    stats = final.stats if isinstance(final.stats, dict) else {}
+    verdict = str(stats.get("verdict") or "DONE")
+    bar = stats.get("status_bar") or {}
+    text = str(bar.get("text") or f"VERDICT: {verdict}   sequence {stats.get('sequence', [])}")
+    col_map = {"NORMAL": (141, 211, 95), "ANOMALY": (107, 107, 255), "UNCERTAIN": (78, 193, 242)}
+    accent = col_map.get(verdict, (240, 235, 235))
     h, w = img.shape[:2]
-    verdict = str(final.stats.get("verdict") or "UNKNOWN").upper()
-    seq_str = " -> ".join(str(s) for s in (final.stats.get("sequence") or []))
-    dur = final.stats.get("seconds", 0.0)
-
-    if verdict == "NORMAL":
-        banner_color = (30, 160, 60)   # Green
-    elif verdict == "ANOMALY":
-        banner_color = (40, 40, 220)   # Red
-    else:
-        banner_color = (0, 165, 255)   # Amber / Uncertain
-
-    overlay = img.copy()
-    box_h = max(90, int(h * 0.2))
-    cv2.rectangle(overlay, (0, h - box_h), (w, h), banner_color, -1)
-    cv2.addWeighted(overlay, 0.8, img, 0.2, 0, img)
-
-    scale_title = max(0.7, min(1.6, w / 750.0))
-    scale_sub = max(0.45, min(0.95, w / 1000.0))
-    title_text = f"VERDICT: {verdict}"
-    sub_text = f"Sequence: [{seq_str}]  |  Duration: {dur}s"
-
-    cv2.putText(img, title_text, (int(w * 0.04), h - int(box_h * 0.52)),
-                cv2.FONT_HERSHEY_DUPLEX, scale_title, (255, 255, 255), 2, cv2.LINE_AA)
-    cv2.putText(img, sub_text, (int(w * 0.04), h - int(box_h * 0.18)),
-                cv2.FONT_HERSHEY_SIMPLEX, scale_sub, (240, 240, 240), 1, cv2.LINE_AA)
+    cv2.rectangle(img, (0, 0), (w, min(72, max(48, h // 10))), (20, 22, 28), -1)
+    cv2.putText(img, text[:110], (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.72, accent, 2, cv2.LINE_AA)
+    anomalies = stats.get("anomalies") or []
+    if anomalies:
+        cv2.putText(img, str(anomalies[0])[:110], (16, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (140, 140, 255), 1, cv2.LINE_AA)
     return img
 
+
+def _scale_detections(detections: List[Dict[str, Any]], src_hw: Tuple[int, int],
+                      dst_hw: Tuple[int, int]) -> List[Dict[str, Any]]:
+    H, W = dst_hw
+    fh, fw = src_hw
+    sx, sy = W / float(fw or W), H / float(fh or H)
+    out = []
+    for i, det in enumerate(detections or []):
+        box = det.get("box") or []
+        if len(box) < 4:
+            continue
+        out.append({
+            "id": i,
+            **det,
+            "box": [round(float(v) * s, 1) for v, s in zip(box[:4], (sx, sy, sx, sy))],
+        })
+    return out
+
+
+def _draw_boxes(img_bgr: np.ndarray, detections: List[Dict[str, Any]],
+                frame_size: Optional[List[int]] = None) -> np.ndarray:
+    H, W = img_bgr.shape[:2]
+    fw, fh = (frame_size or [W, H])[:2]
+    sx, sy = W / float(fw or W), H / float(fh or H)
+    for d in detections or []:
+        box = d.get("box") or []
+        if len(box) < 4:
+            continue
+        x1, y1, x2, y2 = (int(round(float(v) * s)) for v, s in zip(box[:4], (sx, sy, sx, sy)))
+        cv2.rectangle(img_bgr, (x1, y1), (x2, y2), (80, 200, 120), 2)
+        cv2.putText(img_bgr, f"{d.get('name', '')} {float(d.get('conf', 0.0)):.2f}",
+                    (x1, max(14, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 200, 120), 1, cv2.LINE_AA)
+    return img_bgr
+
+
+def _stats_from_frame_dict(
+    d: Dict[str, Any],
+    model_name: str,
+    steps: List[Dict[str, Any]],
+    frame_hw: Tuple[int, int],
+) -> Dict[str, Any]:
+    """Forward ML 1.0.7 run() frame dict verbatim, preserving UI-expected keys."""
+    clean_d = {k: v for k, v in d.items() if k not in ("type", "image_rgb", "annotated_bgr")}
+    ml_seq = list(clean_d.get("sequence") or [])
+    by_step: Dict[int, Dict[str, Any]] = {}
+    for item in ml_seq:
+        if isinstance(item, dict) and item.get("step") is not None:
+            by_step.setdefault(int(item["step"]), item)
+    steps_out = [
+        {**by_step[sid], "status": by_step[sid].get("kind")}
+        if sid in by_step
+        else {"step": sid, "label": s.get("label", ""), "kind": "waiting", "status": "waiting"}
+        for s in steps for sid in [int(s["step"])]
+    ]
+    fw, fh = (clean_d.get("frame_size") or (frame_hw[1], frame_hw[0]))[:2]
+    ml_status = clean_d.get("status")
+    done = int(clean_d.get("steps_done") or 0)
+    active_state = bool(
+        done > 0
+        or clean_d.get("doing")
+        or clean_d.get("taken")
+        or clean_d.get("pending")
+        or clean_d.get("warnings")
+        or (ml_status not in (None, "IDLE"))
+    )
+    return _clean({
+        **clean_d,
+        "model": clean_d.get("model") or model_name,
+        "steps": steps_out,
+        "record": active_state,
+        "final": False,
+        "verdict": None,
+        "anomalies": [],
+        "detections": _scale_detections(clean_d.get("detections") or [], (int(fh), int(fw)), frame_hw),
+    })
+
+
+def _final_from_result(row: Dict[str, Any], model_name: str, steps: List[Dict[str, Any]]) -> FinalResult:
+    d = {k: v for k, v in (row or {}).items() if k not in ("type", "frames")}
+    seq = list(d.get("sequence") or [])
+    total = len(d.get("steps") or []) or len(steps)
+    verdict = d.get("verdict")
+    return FinalResult(
+        stats=_clean({
+            **d,
+            "model": d.get("model") or model_name,
+            "state": verdict,
+            "order_done": seq,
+            "steps_done": len(seq),
+            "steps_total": total,
+        }),
+        raw=row,
+    )
+
+
 class SequenceSession:
-    def __init__(self, engine: SequenceEngine, mon: Any, infer_mod: Any, session_id: str, kind: str,
-                 source: Optional[str], model_name: str):
-        self.engine, self.mon, self._infer = engine, mon, infer_mod
-        self.session_id, self.kind, self.source, self.model_name = session_id, kind, source, model_name
-        self.steps = [dict(s) for s in mon.steps]
+    """Per-frame orchestrator backed by `sop_sequence.infer.run(..., stream=True)`."""
+
+    def __init__(self, engine: SequenceEngine, model_root: Path, model_name: str,
+                 steps: List[Dict[str, Any]], session_id: str, kind: str,
+                 source: Optional[str], out_dir: str):
+        self.engine = engine
+        self.model_root = model_root
+        self.model_name = model_name
+        self.steps = [dict(s) for s in steps]
+        self.session_id = session_id
+        self.kind = kind
+        self.source = source
+        self._out_dir = out_dir
         self.lock = threading.RLock()
-        self.closed, self.finished, self.final = False, False, None
-        self.frames, self.last_activity, self.last_stats, self._t0 = 0, time.time(), None, None
+        self.closed = self.finished = False
+        self.final: Optional[FinalResult] = None
+        self.last_stats: Optional[Dict[str, Any]] = None
+        self.frames = 0
+        self.last_activity = time.time()
+        self._in_q: "queue.Queue[Any]" = queue.Queue()
+        self._stop_event = threading.Event()
+        self._iter: Optional[Iterator[Dict[str, Any]]] = None
+
+    def _frame_generator(self):
+        while True:
+            item = self._in_q.get()
+            if item is _FRAME_END:
+                return
+            yield item
+
+    def _start_stream(self) -> None:
+        session_out = str(Path(self._out_dir) / self.session_id)
+        self._iter = pkg_infer.run(
+            str(self.model_root),
+            self._frame_generator(),
+            output_dir=session_out,
+            model=self.model_name,
+            name=self.session_id,
+            stream=True,
+            draw=True,
+            with_image=False,
+            keep_frames=False,
+            keep_loaded=True,
+            stop_event=self._stop_event,
+        )
 
     def process(self, frame_bgr: np.ndarray, t: Optional[float] = None) -> FrameResult:
         with self.lock:
-            if self.closed: raise SequenceInferenceError(f"Session {self.session_id} is already finished")
+            if self.closed:
+                raise SequenceInferenceError(f"Session {self.session_id} is already finished")
             if frame_bgr is None or getattr(frame_bgr, "ndim", 0) != 3:
                 raise ValueError("process() requires a BGR image (H, W, 3)")
-            if t is None:
-                now = time.perf_counter()
-                self._t0 = now if self._t0 is None else self._t0
-                t = now - self._t0
+            self._in_q.put((frame_bgr, float(t) if t is not None else None))
+            if self._iter is None:
+                self._start_stream()
+
             torch = _torch()
-            ctx = torch.inference_mode() if torch is not None else contextlib.nullcontext()
-            with ctx:
-                st = self.mon.process_frame(frame_bgr, float(t))
+            with (torch.inference_mode() if torch is not None else contextlib.nullcontext()):
+                ev = next(self._iter)
+
+            if ev.get("type") != "frame":
+                raise SequenceInferenceError(ev.get("error") or "ML stream ended unexpectedly")
+
+            annotated_bgr = ev.pop("annotated_bgr", None)
+            ev.pop("image_rgb", None)
             self.frames += 1
             self.last_activity = time.time()
-            stats = self._frame_stats(st, frame_bgr)
-            self.last_stats = stats
-            return FrameResult(stats=stats, status=st, frame_size=(frame_bgr.shape[1], frame_bgr.shape[0]))
+            self.last_stats = _stats_from_frame_dict(ev, self.model_name, self.steps, frame_bgr.shape[:2])
+            return FrameResult(
+                stats=self.last_stats,
+                status=ev,
+                frame_size=(frame_bgr.shape[1], frame_bgr.shape[0]),
+                annotated_bgr=annotated_bgr,
+            )
 
-    def draw(self, frame_bgr: np.ndarray, fr: Optional[FrameResult] = None, boxes: bool = True, hud: bool = True) -> np.ndarray:
-        img = frame_bgr.copy()
-        st = fr.status if fr is not None else None
-        if boxes and st is not None:
-            H, W = img.shape[:2]
-            fw, fh = st.frame_size if st.frame_size and st.frame_size[0] else (W, H)
-            sx, sy = W / float(fw), H / float(fh)
-            for d in st.detections:
-                x1, y1, x2, y2 = (int(round(float(v))) for v in d["box"])
-                cv2.rectangle(img, (int(x1 * sx), int(y1 * sy)), (int(x2 * sx), int(y2 * sy)), (80, 200, 120), 2)
-                cv2.putText(img, f"{d['name']} {float(d['conf']):.2f}", (int(x1 * sx), max(14, int(y1 * sy) - 6)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 200, 120), 1, cv2.LINE_AA)
-        if hud:
-            try: return self.mon.draw(img, st)
-            except Exception as e: logger.debug(f"[SEQ] HUD error: {e}")
+    def draw(self, frame_bgr: np.ndarray, fr: Optional[FrameResult] = None,
+             boxes: bool = True, hud: bool = True) -> np.ndarray:
+        img = (
+            fr.annotated_bgr.copy()
+            if (hud and fr is not None and fr.annotated_bgr is not None)
+            else frame_bgr.copy()
+        )
+        if boxes and fr is not None:
+            dets = (fr.stats or {}).get("detections") or []
+            _draw_boxes(img, dets)
         return img
 
     def finish(self) -> FinalResult:
         with self.lock:
-            if self.finished and self.final is not None: return self.final
-            try:
-                res = self.mon.stop()
-                seq_list = list(res.sequence)
-                steps_out = []
-                taken_back_final = []
-                done_count = 0
-                for s in res.steps:
-                    st_up = str(getattr(s, "status", "") or "").upper()
-                    if st_up in ("OK", "COMPLETED", "INITIAL_STATE", "RECOGNISED_UNVERIFIED"):
-                        norm_st, in_order = "done", True
-                        done_count += 1
-                    elif st_up == "OUT OF ORDER":
-                        norm_st, in_order = "out_of_order", False
-                        done_count += 1
-                    elif st_up == "REMOVED":
-                        norm_st, in_order = "taken_back", False
-                        taken_back_final.append(s.step)
-                    elif st_up == "MISSING":
-                        norm_st, in_order = "missing", None
-                    else:
-                        norm_st, in_order = "waiting", None
-                    steps_out.append({
-                        "step": s.step,
-                        "label": s.label,
-                        "status": norm_st,
-                        "raw_status": st_up,
-                        "t": round(float(s.done_s), 2) if s.done_s is not None else None,
-                        "took": round(float(s.duration_s), 2) if s.duration_s is not None else None,
-                        "detected": s.detected_pct,
-                        "in_order": in_order,
-                        "note": getattr(s, "evidence", "") or "",
-                    })
-                total = len(steps_out) or len(self.steps)
-                stats = {
-                    "verdict": res.verdict,
-                    "sequence": seq_list,
-                    "steps": steps_out,
-                    "steps_done_count": len(seq_list) or done_count,
-                    "total_steps": total,
-                    "steps_progress": round(((len(seq_list) or done_count) / total) * 100, 1) if total > 0 else 0.0,
-                    "taken_back": taken_back_final,
-                    "anomalies": list(res.anomalies),
-                    "reasons": list(res.anomalies),
-                    "report": res.report,
-                    "seconds": round(float(res.seconds), 2),
-                    "fps": round(float(res.fps), 1),
-                    "frames_read": res.frames_read,
-                    "frames_to_model": res.frames_to_model,
-                    "frame_ms": res.frame_ms,
-                    "out_dir": res.out_dir,
-                    "stopped": res.stopped,
-                }
-                self.final = FinalResult(stats=_clean(stats), raw=res)
-            except RuntimeError as e:
-                self.final = FinalResult(stats={"verdict": None, "sequence": [], "anomalies": [str(e)]})
+            if self.finished and self.final is not None:
+                return self.final
+            row: Dict[str, Any] = {}
+            if self._iter is not None:
+                try:
+                    self._in_q.put(_FRAME_END)
+                    for item in self._iter:
+                        if item.get("type") == "result":
+                            row = item
+                finally:
+                    try:
+                        self._iter.close()
+                    except Exception:
+                        pass
+                    self._iter = None
+            if row and row.get("verdict") is not None:
+                self.final = _final_from_result(row, self.model_name, self.steps)
+            else:
+                err = row.get("error") or "no frames processed"
+                self.final = FinalResult(stats={"verdict": None, "sequence": [], "order_done": [], "anomalies": [err]})
             self.finished = self.closed = True
             self.engine._release(self)
             return self.final
 
     def abort(self, reason: str = "") -> None:
         with self.lock:
-            if self.closed: return
+            if self.closed:
+                return
             self.closed = True
-            try: self.mon.start("idle")
-            except Exception as e: logger.debug(f"[SEQ] abort: {e}")
+            self._stop_event.set()
+            self._in_q.put(_FRAME_END)
+            if self._iter is not None:
+                try:
+                    for _ in self._iter:
+                        pass
+                except Exception as e:
+                    logger.debug(f"[SEQ] abort drain: {e}")
+                finally:
+                    try:
+                        self._iter.close()
+                    except Exception:
+                        pass
+                    self._iter = None
             self.engine._release(self)
-            logger.info(f"[SEQ] {self.session_id}: inspection dropped ({reason})")
+            logger.info(f"[SEQ] {self.session_id}: dropped ({reason})")
 
-    def idle_s(self) -> float: return time.time() - self.last_activity
+    def idle_s(self) -> float:
+        return time.time() - self.last_activity
 
-    def _frame_stats(self, st: Any, frame: np.ndarray) -> Dict[str, Any]:
-        """Returns the real measurements and sequence progression produced by the ML."""
-        H, W = frame.shape[:2]
-        fw, fh = st.frame_size if st.frame_size and st.frame_size[0] else (W, H)
-        sx, sy = W / float(fw), H / float(fh)
-        dets = [
-            {"id": i, "name": d["name"], "conf": round(float(d["conf"]), 3),
-             "box": [round(float(d["box"][0]) * sx, 1), round(float(d["box"][1]) * sy, 1),
-                     round(float(d["box"][2]) * sx, 1), round(float(d["box"][3]) * sy, 1)]}
-            for i, d in enumerate(st.detections)
-        ]
-        events = [
-            {"kind": e.kind, "step": e.step, "label": e.label, "t": round(float(e.t), 2),
-             "in_order": e.in_order, "detected": e.detected, "note": e.note}
-            for e in st.events
-        ]
-
-        # Map model steps against infer.py StepTracker state (done / pending / warning / doing / taken_back)
-        done_map = {int(d["step"]): d for d in (st.steps_done or [])}
-        pending_map = {int(k): round(float(v), 2) for k, v in (getattr(st, "pending", None) or {}).items()}
-        warnings_map = {int(k): str(v) for k, v in (getattr(st, "warnings", None) or {}).items()}
-        doing_set = {int(s) for s in (getattr(st, "doing", None) or [])}
-        taken_set = {int(s) for s in (getattr(st, "taken", None) or [])}
-        taken_back_list = [int(s) for s in (getattr(st, "taken_back", None) or [])]
-        taken_back_set = set(taken_back_list)
-        ev_notes = {int(e.step): str(e.note) for e in (st.events or []) if getattr(e, "note", None)}
-
-        steps_out = []
-        for s in self.steps:
-            sid = int(s["step"])
-            d_info = done_map.get(sid, {})
-            if sid in done_map:
-                in_ord = d_info.get("in_order", True)
-                st_val = "done" if in_ord else "out_of_order"
-                step_t = d_info.get("t")
-                step_det = d_info.get("detected")
-                step_note = ev_notes.get(sid, "") if not in_ord else ""
-            elif sid in pending_map:
-                st_val = "confirming"
-                in_ord = None
-                step_t = pending_map[sid]
-                step_det = None
-                step_note = ""
-            elif sid in warnings_map:
-                st_val = "warning"
-                in_ord = None
-                step_t = None
-                step_det = None
-                step_note = warnings_map[sid]
-            elif sid in doing_set:
-                st_val = "doing"
-                in_ord = None
-                step_t = None
-                step_det = None
-                step_note = ""
-            elif sid in taken_back_set:
-                st_val = "taken_back"
-                in_ord = False
-                step_t = None
-                step_det = None
-                step_note = ev_notes.get(sid) or "Undone before completion"
-            else:
-                st_val = "waiting"
-                in_ord = None
-                step_t = None
-                step_det = None
-                step_note = ""
-
-            steps_out.append({
-                "step": sid,
-                "label": s.get("label", f"Step {sid}"),
-                "status": st_val,
-                "t": step_t,
-                "detected": step_det,
-                "in_order": in_ord,
-                "taken": sid in taken_set,
-                "note": step_note,
-            })
-
-        state_str = str(st.state or "INSPECTING")
-        any_shown_ooo = any(d.get("in_order") is False for d in (st.steps_done or []))
-        has_anomaly = any_shown_ooo or state_str == "OUT OF ORDER"
-        has_order_warning = (not has_anomaly) and (bool(warnings_map) or state_str == "OUT OF ORDER?")
-
-        if state_str == "WARMING":
-            live_status = "WARMING"
-        elif has_anomaly:
-            live_status = "ANOMALY"
-        elif has_order_warning:
-            live_status = "ORDER_WARNING"
-        elif state_str == "STEP IN PROGRESS":
-            live_status = "STEP_IN_PROGRESS"
-        elif state_str == "INSPECTING":
-            live_status = "NORMAL"
-        else:
-            live_status = state_str
-
-        total = len(self.steps)
-        done_count = len(st.steps_done or [])
-        progress = round((done_count / total) * 100, 1) if total > 0 else 0.0
-
-        return _clean({
-            "frame": int(st.index),
-            "frames_processed": int(st.index),
-            "model_name": self.model_name,
-            "active_model": self.model_name,
-            "t": round(float(st.t), 2),
-            "state": state_str,
-            "status": live_status,
-            "steps_done": st.steps_done,
-            "doing": sorted(doing_set),
-            "taken": sorted(taken_set),
-            "pending": pending_map,
-            "warnings": warnings_map,
-            "taken_back": taken_back_list,
-            "sequence": [d["step"] for d in (st.steps_done or [])],
-            "steps": steps_out,
-            "total_steps": total,
-            "steps_done_count": done_count,
-            "steps_progress": progress,
-            "is_anomaly_frame": has_anomaly,
-            "is_order_warning": has_order_warning,
-            "record": state_str != "IDLE",
-            "events": events,
-            "detections": dets,
-            "fps": round(float(st.fps), 1),
-            "latency_ms": round(float(st.frame_ms), 1),
-            "stage_ms": {k: round(float(v), 1) for k, v in (st.stage_ms or {}).items()},
-            "model_frame": bool(st.model_frame),
-        })
 
 class SequenceEngine:
     def __init__(self):
         self._lock = threading.RLock()
-        self._mon, self._infer, self._active = None, None, None
-        self.model_name, self.info = None, {}
+        self._active: Optional[SequenceSession] = None
+        self._active_run_id: Optional[str] = None
+        self._model_root: Optional[Path] = None
+        self.model_name: Optional[str] = None
+        self.info: Dict[str, Any] = {}
 
     @property
-    def loaded(self) -> bool: return self._mon is not None
+    def loaded(self) -> bool:
+        return self._model_root is not None and self.model_name is not None
 
     @property
     def active_session_id(self) -> Optional[str]:
-        return self._active.session_id if self._active is not None else None
+        if self._active is not None:
+            return self._active.session_id
+        return self._active_run_id
 
     def load(self, model_name: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
         with self._lock:
-            if self._active is not None:
-                raise SequenceBusyError(f"Cannot reload model while inspection '{self._active.session_id}' is running")
-            env = prepare_environment()
-            workspace_home = Path(env["home"])
+            if self.active_session_id is not None:
+                raise SequenceBusyError(f"Cannot reload model while inspection '{self.active_session_id}' is running")
+            workspace_home = _home()
             name = resolve_model_name(model_name, workspace_home)
-            if self.loaded and name == self.model_name and not force: return self.info
+            if self.loaded and name == self.model_name and not force:
+                return self.info
             pre = preflight(name, workspace_home)
             if not pre["ok"]:
                 raise SequenceModelError(f"Model '{name}' cannot be loaded: " + ", ".join(pre["problems"]))
             model_root, model_source = _resolve_model_root(name, workspace_home)
             self.close()
 
-            prev_env_home = os.environ.get("SOP_MONITOR_HOME")
-            try:
-                os.environ["SOP_MONITOR_HOME"] = str(model_root)
-                infer = import_infer()
-                cur_app_root = getattr(infer, "APP_ROOT", None)
-                if cur_app_root is None or Path(cur_app_root).resolve() != model_root.resolve():
-                    infer = importlib.reload(infer)
-                    global _infer_mod
-                    _infer_mod = infer
-                t0 = time.time()
-                engine_out_dir = _config.out_dir
-                if not engine_out_dir:
-                    try:
-                        from app.core.app_paths import get_inference_base_dir
-                        engine_out_dir = str(get_inference_base_dir())
-                    except Exception:
-                        inf_dir = workspace_home.parent / "sequence_inference"
-                        inf_dir.mkdir(parents=True, exist_ok=True)
-                        engine_out_dir = str(inf_dir)
-                logger.info(f"[SEQ] Loading {model_source} model '{name}' from {model_root}...")
-                mon = infer.SOPMonitor(name, out_dir=engine_out_dir, save_results=_config.save_results,
-                                       check_every_s=_config.check_every_s, log=lambda s: logger.debug(f"[ML] {s}"))
-            finally:
-                os.environ["SOP_MONITOR_HOME"] = prev_env_home if prev_env_home is not None else str(workspace_home)
+            t0 = time.time()
+            logger.info(f"[SEQ] Loading {model_source} model '{name}' from {model_root} via sop_sequence 1.0.7...")
+            if hasattr(pkg_infer, "_session"):
+                warm = pkg_infer._session(str(model_root), name, True)
+                steps = list(warm.steps)
+                detectors = list(getattr(warm.monitor, "detectors", []) or [])
+            else:
+                steps = model_steps(name, workspace_home)
+                detectors = []
 
-            self._mon, self._infer, self.model_name = mon, infer, name
+            self._model_root = model_root
+            self.model_name = name
             self._cudnn_benchmark_off()
             torch = _torch()
             self.info = _clean({
-                "model": name, "home": str(model_root), "source": model_source,
-                "detectors": list(mon.detectors),
-                "steps": list(mon.steps), "cuda": bool(torch is not None and torch.cuda.is_available()),
-                "load_seconds": round(time.time() - t0, 1)
+                "model": name,
+                "home": str(model_root),
+                "source": model_source,
+                "detectors": detectors,
+                "steps": steps,
+                "cuda": bool(torch is not None and torch.cuda.is_available()),
+                "load_seconds": round(time.time() - t0, 1),
             })
             logger.info(f"[SEQ] Model '{name}' ready in {self.info['load_seconds']}s")
             return self.info
 
     def close(self) -> None:
         with self._lock:
-            if self._active is not None: self._active.abort("Engine closed")
-            if self._mon is not None:
-                try: self._mon.close()
-                except Exception as e: logger.warning(f"[SEQ] Closing model: {e}")
-            self._mon, self._infer, self.model_name, self.info = None, None, None, {}
+            if self._active is not None:
+                self._active.abort("Engine closed")
+            try:
+                pkg_infer.release()
+            except Exception as e:
+                logger.warning(f"[SEQ] Releasing models: {e}")
+            self._model_root = None
+            self.model_name = None
+            self.info = {}
 
     @staticmethod
     def _cudnn_benchmark_off() -> None:
         torch = _torch()
         if torch is not None:
-            try: torch.backends.cudnn.benchmark = False
-            except Exception: pass
+            try:
+                torch.backends.cudnn.benchmark = False
+            except Exception:
+                pass
+
+    def _ensure_ready(self, session_id: str, model_name: Optional[str]) -> Tuple[Path, str, List[Dict[str, Any]]]:
+        a = self._active
+        if a is not None:
+            if a.session_id == session_id:
+                a.abort("Replaced by new run")
+            elif a.idle_s() > _config.stale_session_s:
+                a.abort(f"Idle {a.idle_s():.0f}s - taken over by '{session_id}'")
+            else:
+                raise SequenceBusyError(f"Inspection '{a.session_id}' is currently running on the GPU")
+        if self._active_run_id is not None:
+            raise SequenceBusyError(f"Inspection '{self._active_run_id}' is currently running on the GPU")
+        want = resolve_model_name(model_name) if model_name else None
+        if not self.loaded or (want is not None and want != self.model_name):
+            self.load(want)
+        self._cudnn_benchmark_off()
+        assert self._model_root is not None and self.model_name is not None
+        return self._model_root, self.model_name, list(self.info.get("steps") or [])
 
     def open_session(self, session_id: str, kind: str = "video", source: Optional[str] = None,
                      model_name: Optional[str] = None) -> SequenceSession:
         with self._lock:
-            a = self._active
-            if a is not None:
-                if a.session_id == session_id: a.abort("Replaced by new run of same session")
-                elif a.idle_s() > _config.stale_session_s: a.abort(f"Idle {a.idle_s():.0f}s - taken over by '{session_id}'")
-                else: raise SequenceBusyError(f"Inspection '{a.session_id}' is currently running on the GPU")
-            want = resolve_model_name(model_name) if model_name else None
-            if not self.loaded or (want is not None and want != self.model_name): self.load(want)
-            self._cudnn_benchmark_off()
-            self._mon.start(session_id)
-            sess = SequenceSession(self, self._mon, self._infer, session_id, kind, source, self.model_name)
+            model_root, active_name, steps = self._ensure_ready(session_id, model_name)
+            sess = SequenceSession(
+                self, model_root, active_name, steps, session_id, kind, source, _default_out_dir(_home())
+            )
             self._active = sess
-            logger.info(f"[SEQ] Session '{session_id}' ({kind}) started on model '{self.model_name}'")
+            logger.info(f"[SEQ] Session '{session_id}' ({kind}) started on model '{active_name}'")
             return sess
+
+    def run_video(
+        self,
+        video_path: str,
+        session_id: str = "video",
+        model_name: Optional[str] = None,
+        on_frame: Optional[Callable[[Dict[str, Any], np.ndarray, np.ndarray], None]] = None,
+        stop_event: Optional[threading.Event] = None,
+        output_dir: Optional[str] = None,
+        fps: Optional[float] = None,
+    ) -> FinalResult:
+        """Run sop_sequence 1.0.7 infer.run() directly on a video file with warm GPU caching."""
+        with self._lock:
+            model_root, active_name, steps = self._ensure_ready(session_id, model_name)
+            self._active_run_id = session_id
+
+        out_dir = output_dir or str(Path(_default_out_dir(_home())) / session_id)
+
+        def _on_ml_frame(d: Dict[str, Any]) -> None:
+            if on_frame is None:
+                return
+            img_rgb = d.pop("image_rgb", None)
+            ann_bgr = d.pop("annotated_bgr", None)
+            if img_rgb is not None:
+                raw_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+            elif ann_bgr is not None:
+                raw_bgr = ann_bgr
+            else:
+                return
+            h_f, w_f = raw_bgr.shape[:2]
+            stats = _stats_from_frame_dict(d, active_name, steps, (h_f, w_f))
+            if ann_bgr is None:
+                ann_bgr = raw_bgr.copy()
+            _draw_boxes(ann_bgr, d.get("detections") or [], d.get("frame_size"))
+            on_frame(stats, ann_bgr, raw_bgr)
+
+        try:
+            torch = _torch()
+            with (torch.inference_mode() if torch is not None else contextlib.nullcontext()):
+                summary = pkg_infer.run(
+                    str(model_root),
+                    str(video_path),
+                    output_dir=out_dir,
+                    model=active_name,
+                    name=session_id,
+                    fps=fps,
+                    on_frame=_on_ml_frame if on_frame is not None else None,
+                    stop_event=stop_event,
+                    draw=on_frame is not None,
+                    with_image=on_frame is not None,
+                    keep_frames=False,
+                    keep_loaded=True,
+                )
+            results = summary.get("results") or []
+            if not results:
+                raise SequenceInferenceError(summary.get("error") or "Video inference produced no result")
+            row = results[0]
+            if row.get("verdict") is None and not (stop_event is not None and stop_event.is_set()):
+                raise SequenceInferenceError(row.get("error") or summary.get("error") or "Video inference failed")
+            return _final_from_result(row, active_name, steps)
+        finally:
+            with self._lock:
+                if self._active_run_id == session_id:
+                    self._active_run_id = None
 
     def _release(self, sess: SequenceSession) -> None:
         with self._lock:
-            if self._active is sess: self._active = None
+            if self._active is sess:
+                self._active = None
 
-    def steps(self) -> List[Dict[str, Any]]: return list(self.info.get("steps") or [])
+    def steps(self) -> List[Dict[str, Any]]:
+        return list(self.info.get("steps") or [])
 
-_engine: Optional[SequenceEngine] = None
-_engine_lock = threading.Lock()
 
 def get_engine() -> SequenceEngine:
     global _engine
     with _engine_lock:
-        if _engine is None: _engine = SequenceEngine()
+        if _engine is None:
+            _engine = SequenceEngine()
         return _engine
+
 
 def set_engine(engine: SequenceEngine) -> None:
     global _engine
-    with _engine_lock: _engine = engine
+    with _engine_lock:
+        _engine = engine
+
 
 def preload(model_name: Optional[str] = None) -> Dict[str, Any]:
     return get_engine().load(model_name)
+
 
 def shutdown() -> None:
     global _engine
     with _engine_lock:
         e, _engine = _engine, None
-    if e is not None: e.close()
+    if e is not None:
+        e.close()

@@ -25,9 +25,7 @@ export function useAnomalyStatus({
     return detections;
   }, [hasActiveStream, detections]);
 
-  const backendStatus = backendStats.status;
-  const isAnomalyFrame = backendStats.is_anomaly_frame === true;
-  const verdict = backendStats.verdict;
+  const verdict = backendStats.verdict ?? null;
 
   const anomalyStatus: AnomalyStatus = useMemo(() => {
     if (!hasActiveStream && detections.length === 0) {
@@ -36,7 +34,7 @@ export function useAnomalyStatus({
         type: 'NONE',
         message: isCameraSource ? 'NO CAMERA' : 'STANDBY',
         subMessage: isCameraSource
-          ? 'No Luxonis OAK-D / USB camera connected'
+          ? 'No camera connected'
           : 'Waiting for video stream...',
         verdict: null,
       };
@@ -58,44 +56,45 @@ export function useAnomalyStatus({
       };
     }
 
-    if (isRunning && (isStarting || backendStatus === 'WARMING' || framesProcessed === 0)) {
-      return {
-        isAnomaly: false,
-        type: 'WARMING',
-        message: 'WARMING',
-        subMessage: 'Warming up AI engine and acquiring targets...',
-        verdict: null,
-      };
-    }
+    const statusBar = backendStats.status_bar;
+    const mlStatus = String(statusBar?.status || backendStats.state || backendStats.status || '');
+    const statusColor = (statusBar?.color || backendStats.status_color) ? String(statusBar?.color || backendStats.status_color) : undefined;
+    const isAnomaly =
+      mlStatus === 'OUT OF ORDER' ||
+      mlStatus === 'ANOMALY' ||
+      verdict === 'ANOMALY';
 
-    const isAnomaly = isAnomalyFrame || backendStatus === 'ANOMALY' || verdict === 'ANOMALY';
-    const rawDoing = backendStats.doing;
-    const doingArr = Array.isArray(rawDoing) ? rawDoing : rawDoing != null ? [rawDoing] : [];
-    const doing = doingArr.length > 0 ? Number(doingArr[0]) : null;
-    const doingStepObj = doing != null && Array.isArray(backendStats.steps)
-      ? backendStats.steps.find((s: any) => s.step === doing || s.id === doing)
-      : null;
-    const doingLabel = doingStepObj ? doingStepObj.label : doing != null ? `Step ${doing}` : undefined;
+    const mlSeq = Array.isArray(backendStats.sequence) ? backendStats.sequence : [];
+    const rawSteps = Array.isArray(backendStats.steps) ? backendStats.steps : [];
+    const activeItem =
+      mlSeq.find((s: any) => typeof s === 'object' && (s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning'))
+      || rawSteps.find((s: any) => s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning' || s.status === 'doing' || s.status === 'confirming');
+    const doing = activeItem ? Number(activeItem.step ?? activeItem.id) : null;
+    const doingLabel = activeItem?.label ? String(activeItem.label) : undefined;
+    const anomalyDetails = Array.isArray(backendStats.anomalies) && backendStats.anomalies.length > 0
+      ? backendStats.anomalies.join(' • ')
+      : '';
+    const hasWarnings = Boolean(
+      (backendStats.warnings && Object.keys(backendStats.warnings).length > 0) ||
+      mlSeq.some((s: any) => typeof s === 'object' && s.kind === 'warning')
+    );
 
     return {
       isAnomaly,
-      type: isAnomaly ? 'DEVIATION' : 'NONE',
-      message: isAnomaly ? 'DEVIATION DETECTED' : 'ON TRACK',
+      type: isAnomaly ? 'ANOMALY' : (hasWarnings || verdict === 'UNCERTAIN') ? 'DEVIATION' : 'NONE',
+      message: verdict || mlStatus || (isStarting ? 'STARTING' : ''),
+      mlStatus,
+      statusColor,
       subMessage: isAnomaly
-        ? 'Step performed out of sequence or deviation detected.'
-        : doingLabel
-          ? `Inspecting SOP cycle. Current action: ${doingLabel}.`
-          : `Inspecting SOP cycle (${String(backendStats.state || 'INSPECTING')}).`,
+        ? (anomalyDetails || mlStatus)
+        : doingLabel || statusBar?.text || mlStatus,
       doingStep: doing,
       doingLabel,
       verdict,
       detectedCount: detections.length,
-      expectedCount: backendStats.total_steps || 5,
-      difference: 0,
-      foreignSpecies: [],
-      foreignCount: 0,
+      expectedCount: backendStats.steps_total ?? 0,
     };
-  }, [hasActiveStream, detections, isCameraSource, framesProcessed, isRunning, isStarting, backendStatus, isAnomalyFrame, verdict, backendStats]);
+  }, [hasActiveStream, detections, isCameraSource, framesProcessed, isRunning, isStarting, verdict, backendStats]);
 
   const prevAnomalyRef = useRef(anomalyStatus.isAnomaly);
   const isAnomaly = anomalyStatus.isAnomaly;

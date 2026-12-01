@@ -35,7 +35,7 @@ if [[ -x "$VENV_PYTHON" ]]; then
   if "$VENV_PYTHON" -c "
 import sys
 try:
-    import fastapi, uvicorn, cv2, torch, torchvision, yaml, ultralytics, mediapipe, timm, safetensors, huggingface_hub, scipy
+    import fastapi, uvicorn, cv2, torch, torchvision, yaml, ultralytics, mediapipe, timm, safetensors, huggingface_hub, scipy, PIL
     print('VENV_HEALTHY')
 except Exception:
     sys.exit(1)
@@ -49,12 +49,26 @@ if [[ "$VENV_HEALTHY" -ne 1 ]]; then
   bash "$BACKEND_DIR/setup_linux.sh"
 fi
 
-# 2. Fast pre-flight check: install bundled TrayCount wheel if missing
-if ! "$VENV_PYTHON" -c "from traycount import TrayCounter" 2>/dev/null; then
-  WHL_FILE="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1 || true)"
+# 2. Fast pre-flight check: install/upgrade bundled sop_sequence wheel if needed
+WHL_FILE="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'sop_sequence-*.whl' -print 2>/dev/null | sort -V -r | head -n 1 || true)"
+SOP_OK=0
+if "$VENV_PYTHON" -c "
+import sys, os, re, importlib.metadata as md
+import sop_sequence
+from sop_sequence import infer, train
+installed = md.version('sop-sequence')
+whl = sys.argv[1] if len(sys.argv) > 1 else ''
+m = re.search(r'sop_sequence-([0-9]+(?:\.[0-9]+)*)', os.path.basename(whl))
+sys.exit(0 if (not m or m.group(1) == installed) else 1)
+" "$WHL_FILE" 2>/dev/null; then
+  SOP_OK=1
+fi
+if [[ "$SOP_OK" -ne 1 ]]; then
   if [[ -n "$WHL_FILE" && -f "$WHL_FILE" ]]; then
     echo "Installing $(basename "$WHL_FILE")..."
-    "$VENV_PYTHON" -m pip install --quiet --no-deps --force-reinstall "$WHL_FILE" 2>/dev/null || true
+    "$VENV_PYTHON" -m pip install --quiet --no-deps --force-reinstall --no-cache-dir "$WHL_FILE" 2>/dev/null || true
+  else
+    echo "WARNING: sop_sequence wheel not found in app/ml/whl."
   fi
 fi
 

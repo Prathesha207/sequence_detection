@@ -1,10 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type MutableRefObject } from 'react';
 import type { StreamSourceType, LogEntry } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
 import { loadModelSteps } from '../utils/modelService';
 import { resetBBoxCache } from '../utils/mlDataMapper';
-import { loadSessionState, saveSessionState } from '../utils/sessionPersistence';
+import { clearVideoSessionState, loadSessionState, saveSessionState } from '../utils/sessionPersistence';
 
 export function useVideoPipeline({
   showToast,
@@ -17,7 +17,9 @@ export function useVideoPipeline({
   setFps,
   setCameraStartingState,
   setSourceType,
-  setIsStarting
+  setIsStarting,
+  setLastVideoFrame,
+  pendingBackendResetRef,
 }: {
   showToast: (type: 'error' | 'success' | 'info', message: string) => void;
   addLog: (message: string, level?: LogEntry['level']) => void;
@@ -30,6 +32,8 @@ export function useVideoPipeline({
   setCameraStartingState: (state: any) => void;
   setSourceType: (type: StreamSourceType) => void;
   setIsStarting: (starting: boolean) => void;
+  setLastVideoFrame?: (frame: string | undefined) => void;
+  pendingBackendResetRef?: MutableRefObject<Promise<void> | null>;
 }) {
   const _session = loadSessionState();
   const [customVideoUrl, setCustomVideoUrl] = useState<string | undefined>(_session?.customVideoUrl);
@@ -46,16 +50,22 @@ export function useVideoPipeline({
   const [cameraRecordName, setCameraRecordName] = useState<string | undefined>(undefined);
 
   const clearCameraRecording = () => {
-    if (cameraRecordSessionId) {
-      fetch(`${getApiBaseUrl()}/video/clear/${cameraRecordSessionId}`, { method: 'POST' }).catch(() => {});
-    }
+    const prevRecId = cameraRecordSessionId;
     setCameraRecordSessionId(null);
     setCameraRecordUrl(undefined);
     setCameraRecordName(undefined);
+    setVideoDimensions(null);
     setIsRunning(false);
+    setIsStarting(false);
+    useInferenceStore.getState().setVideoLoading(false);
     setDetections([]);
+    setFramesProcessed(0);
+    setFps(0);
     useInferenceStore.getState().resetStats();
     resetBBoxCache();
+    if (prevRecId) {
+      fetch(`${getApiBaseUrl()}/video/reset/${prevRecId}`, { method: 'POST' }).catch(() => {});
+    }
     addLog('Camera recording cleared • Returned to live camera feed.', 'info');
   };
 
@@ -72,6 +82,9 @@ export function useVideoPipeline({
     isCameraRecording?: boolean
   ): Promise<void> => {
     const isRecordedStream = Boolean(isCameraRecording);
+    setLastVideoFrame?.(undefined);
+    setVideoDimensions(null);
+    setAutoStartRecordedInference(false);
 
     if (isRecordedStream) {
       if (sessionId) {
@@ -160,23 +173,23 @@ export function useVideoPipeline({
   };
 
   const handleClearVideo = () => {
-    // If backend video was running, signal stop and clear temporary session files
-    if (videoSessionId) {
-      fetch(`${getApiBaseUrl()}/video/clear/${videoSessionId}`, { method: 'POST' })
-        .catch(() => {});
-    }
     setCustomVideoUrl(undefined);
     setLocalPreviewUrl(undefined);
     setVideoSessionId(null);
     setCustomVideoName(undefined);
-    setSourceType('uploaded-video');
+    setVideoDimensions(null);
+    setAutoStartRecordedInference(false);
+    setInitialUploadFile(undefined);
+    setLastVideoFrame?.(undefined);
     setIsRunning(false);
+    setIsStarting(false);
+    useInferenceStore.getState().setVideoLoading(false);
     setDetections([]);
     setFramesProcessed(0);
     setFps(0);
     useInferenceStore.getState().resetStats();
-    showToast('info', 'Video cleared.');
-    addLog('Reset video canvas and cleared all detections.', 'info');
+    resetBBoxCache();
+    clearVideoSessionState();
   };
 
   const startVideoInference = async (customSessionId?: string) => { 
@@ -206,6 +219,9 @@ export function useVideoPipeline({
     resetBBoxCache();
     setIsStarting(true);
     try {
+      if (pendingBackendResetRef?.current) {
+        await pendingBackendResetRef.current;
+      }
       const selectedModel = useInferenceStore.getState().activeModel;
       if (selectedModel) {
         await loadModelSteps(selectedModel);
