@@ -45,10 +45,9 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
   const activeModel = useInferenceStore((state) => state.activeModel);
   const availableModels = useInferenceStore((state) => state.availableModels);
   const saveCameraInference = useTrainingStore((state) => state.saveCameraInference);
-  const saveOfflineInference = useTrainingStore((state) => state.saveOfflineInference);
   const cycleState = stats.cycle_state ? String(stats.cycle_state).toUpperCase() : '';
   const sequenceName = stats.sequence_name ? String(stats.sequence_name) : '';
-  const isSavingRun = isCameraSource ? (stats.saving_enabled ?? saveCameraInference) : saveOfflineInference;
+  const isSavingCameraRun = Boolean(stats.saving_enabled ?? saveCameraInference);
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [selectingModel, setSelectingModel] = useState<string | null>(null);
   const [confirmDeleteModel, setConfirmDeleteModel] = useState<string | null>(null);
@@ -507,14 +506,16 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
                   {verdict || mlStatus}
                 </span>
               )}
-              <span
-                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border shrink-0 ${isSavingRun
-                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
-                  : 'bg-[var(--bg-card-subtle)] text-[var(--text-muted)] border-[var(--border-color)]'
-                  }`}
-              >
-                {isSavingRun ? 'SAVE ON' : 'NO SAVE'}
-              </span>
+              {isCameraSource && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border shrink-0 ${isSavingCameraRun
+                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                    : 'bg-[var(--bg-card-subtle)] text-[var(--text-muted)] border-[var(--border-color)]'
+                    }`}
+                >
+                  {isSavingCameraRun ? 'SAVE ON' : 'NO SAVE'}
+                </span>
+              )}
             </div>
             <p className="text-[11px] text-[var(--text-muted)] truncate block font-medium" title={modelName}>
               {modelName} · {totalSteps} steps

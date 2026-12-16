@@ -48,7 +48,6 @@ interface TrainingStoreState {
   savedOutputDir: string;
   workspaceDir: string;
   saveCameraInference: boolean;
-  saveOfflineInference: boolean;
   storagePaths: {
     training_dir?: string;
     camera_inference_dir?: string;
@@ -61,7 +60,7 @@ interface TrainingStoreState {
 
   fetchTrainingConfig: () => Promise<void>;
   saveOutputFolder: (folderPath: string) => Promise<{ ok: boolean; error?: string; workspace_dir?: string }>;
-  saveStoragePrefs: (prefs: { save_camera_inference?: boolean; save_offline_inference?: boolean }) => Promise<boolean>;
+  saveStoragePrefs: (prefs: { save_camera_inference?: boolean }) => Promise<boolean>;
   startTraining: () => Promise<boolean>;
   stopTraining: () => Promise<boolean>;
   fetchStatus: () => Promise<void>;
@@ -248,7 +247,6 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
   savedOutputDir: '',
   workspaceDir: '',
   saveCameraInference: true,
-  saveOfflineInference: true,
   storagePaths: {},
   isStarting: false,
   isStopping: false,
@@ -265,7 +263,6 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
           savedOutputDir: saved,
           workspaceDir: res.data.workspace_dir || '',
           saveCameraInference: typeof res.data.save_camera_inference === 'boolean' ? res.data.save_camera_inference : state.saveCameraInference,
-          saveOfflineInference: typeof res.data.save_offline_inference === 'boolean' ? res.data.save_offline_inference : state.saveOfflineInference,
           storagePaths: res.data.storage_paths || state.storagePaths,
           detectionSetup: setup,
           hyperparams: {
@@ -318,10 +315,6 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
             typeof res.data.save_camera_inference === 'boolean'
               ? res.data.save_camera_inference
               : (prefs.save_camera_inference ?? state.saveCameraInference),
-          saveOfflineInference:
-            typeof res.data.save_offline_inference === 'boolean'
-              ? res.data.save_offline_inference
-              : (prefs.save_offline_inference ?? state.saveOfflineInference),
           storagePaths: res.data.storage_paths || state.storagePaths,
         }));
         return true;

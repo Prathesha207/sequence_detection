@@ -376,22 +376,13 @@ class VideoInferenceService:
             last_annotated = None
             frame_idx = 0
             try:
-                from app.core.app_paths import get_bool_setting, get_ml_output_dir
-                save_enabled = session.get("save_results")
-                if save_enabled is None:
-                    save_enabled = get_bool_setting("save_offline_inference", True)
-                save_enabled = bool(save_enabled)
-
-                if save_enabled:
-                    try:
-                        base_output_dir = str(get_ml_output_dir())
-                    except Exception:
-                        base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_output")
-                    session_dir = os.path.join(base_output_dir, session_id)
-                    os.makedirs(session_dir, exist_ok=True)
-                else:
-                    session_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_tmp", session_id)
-                    os.makedirs(session_dir, exist_ok=True)
+                try:
+                    from app.core.app_paths import get_ml_output_dir
+                    base_output_dir = str(get_ml_output_dir())
+                except Exception:
+                    base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_output")
+                session_dir = os.path.join(base_output_dir, session_id)
+                os.makedirs(session_dir, exist_ok=True)
                 session["session_dir"] = session_dir
 
                 orig_name = original_filename or session.get("original_filename")
@@ -401,8 +392,8 @@ class VideoInferenceService:
                 else:
                     video_filename = f"annotated_{session_id}.mp4"
 
-                output_path = os.path.join(session_dir, video_filename) if save_enabled else None
-                results_json_path = os.path.join(session_dir, "results.json") if save_enabled else None
+                output_path = os.path.join(session_dir, video_filename)
+                results_json_path = os.path.join(session_dir, "results.json")
 
                 run_video_path = temp_file_path
                 cap = cv2.VideoCapture(temp_file_path, cv2.CAP_FFMPEG)
@@ -479,10 +470,9 @@ class VideoInferenceService:
                             if frame_idx > total_frames:
                                 total_frames = frame_idx
 
-                            if save_enabled and output_path:
-                                if out_writer is None:
-                                    out_writer = cv2.VideoWriter(output_path, fourcc, video_fps, (w_f, h_f))
-                                out_writer.write(ann_bgr)
+                            if out_writer is None:
+                                out_writer = cv2.VideoWriter(output_path, fourcc, video_fps, (w_f, h_f))
+                            out_writer.write(ann_bgr)
                             last_annotated = ann_bgr
 
                             stream_img = ann_bgr if stream_annotated else frame_bgr
@@ -490,7 +480,7 @@ class VideoInferenceService:
                             if ok_enc:
                                 fb = buf.tobytes()
                                 session["last_frame_bytes"] = fb
-                                if save_enabled and frame_idx % 30 == 1 and session_dir and os.path.isdir(session_dir):
+                                if frame_idx % 30 == 1 and session_dir and os.path.isdir(session_dir):
                                     try:
                                         with open(os.path.join(session_dir, "last_frame.jpg"), "wb") as lf:
                                             lf.write(fb)
@@ -595,19 +585,18 @@ class VideoInferenceService:
                     session["stats"]["progress"] = 100.0
 
                 last_bytes = session.get("last_frame_bytes")
-                if save_enabled and last_bytes and session_dir and os.path.isdir(session_dir):
+                if last_bytes and session_dir and os.path.isdir(session_dir):
                     try:
                         with open(os.path.join(session_dir, "last_frame.jpg"), "wb") as f:
                             f.write(last_bytes)
                     except Exception as e:
                         logger.warning(f"Could not persist last_frame.jpg for session {session_id}: {e}")
 
-                if save_enabled and results_json_path:
-                    try:
-                        with open(results_json_path, "w", encoding="utf-8") as f:
-                            json.dump(session["stats"], f, indent=2, default=str)
-                    except Exception as e:
-                        logger.warning(f"Could not write results.json for session {session_id}: {e}")
+                try:
+                    with open(results_json_path, "w", encoding="utf-8") as f:
+                        json.dump(session["stats"], f, indent=2, default=str)
+                except Exception as e:
+                    logger.warning(f"Could not write results.json for session {session_id}: {e}")
 
             except Exception as e:
                 logger.error(f"Inference error in session {session_id}: {e}", exc_info=True)
@@ -632,7 +621,7 @@ class VideoInferenceService:
                     self._release_session_resources(session_id)
                 logger.info(f"Finished inference for session {session_id} with status {session['status']}")
 
-        if save_enabled and session.get("status") == "completed" and session_dir and not session.get("cleanup_on_exit"):
+        if session.get("status") == "completed" and session_dir and not session.get("cleanup_on_exit"):
             self._archive_completed_session(
                 session_id=session_id,
                 session_dir=session_dir,

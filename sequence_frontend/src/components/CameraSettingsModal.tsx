@@ -95,8 +95,6 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
   const savedOutputDir = useTrainingStore((s) => s.savedOutputDir);
   const defaultOutputDir = useTrainingStore((s) => s.defaultOutputDir);
   const saveCameraInference = useTrainingStore((s) => s.saveCameraInference);
-  const saveOfflineInference = useTrainingStore((s) => s.saveOfflineInference);
-  const storagePaths = useTrainingStore((s) => s.storagePaths);
   const fetchTrainingConfig = useTrainingStore((s) => s.fetchTrainingConfig);
   const saveOutputFolder = useTrainingStore((s) => s.saveOutputFolder);
   const saveStoragePrefs = useTrainingStore((s) => s.saveStoragePrefs);
@@ -488,8 +486,8 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                   </div>
                 </div>
 
-                {/* Output Storage & Auto-Save Controls */}
-                <div className="sm:col-span-2 space-y-2 pt-2 border-t border-[var(--border-color)]/60">
+                {/* Output Storage Header + Browse, followed by Path + Save Live Inference Toggle on one line */}
+                <div className="sm:col-span-2 space-y-1.5 pt-2 border-t border-[var(--border-color)]/60">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
                       <Save className="w-3 h-3 text-[var(--accent-pond)]" />
@@ -501,51 +499,43 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                       type="button"
                       disabled={isRecording}
                       onClick={() => setIsFolderBrowserOpen(true)}
-                      className="px-2 py-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-card)] text-[10px] font-bold text-[var(--accent-pond)] hover:border-[var(--accent-pond)] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      className="px-2 py-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-card)] text-[10px] font-bold text-[var(--accent-pond)] hover:border-[var(--accent-pond)] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
                     >
                       <FolderOpen className="w-3 h-3" />
                       Browse
                     </button>
                   </div>
-                  <div className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-color)] text-[10px] font-mono text-[var(--text-primary)] truncate" title={savedOutputDir || defaultOutputDir || ''}>
-                    {savedOutputDir || defaultOutputDir || 'Default App Folder'}
-                  </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <div className="flex items-center gap-2">
+                    <div
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-color)] text-[10px] font-mono text-[var(--text-primary)] truncate"
+                      title={savedOutputDir || defaultOutputDir || 'Default App Folder'}
+                    >
+                      {savedOutputDir || defaultOutputDir || 'Default App Folder'}
+                    </div>
                     <button
                       type="button"
+                      role="switch"
+                      aria-checked={saveCameraInference}
                       disabled={isRecording}
                       onClick={() => void saveStoragePrefs({ save_camera_inference: !saveCameraInference })}
-                      className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer disabled:opacity-50 ${saveCameraInference
-                        ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-[var(--bg-card)] border-[var(--border-color)] text-[var(--text-muted)]'
-                        }`}
+                      title="Save raw ML frames + annotated result video for each live camera sequence"
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-card)] flex items-center gap-2 cursor-pointer shrink-0 disabled:opacity-50"
                     >
-                      <div className="flex items-center justify-between text-[10px] font-bold">
-                        <span>Camera Sequence Save</span>
-                        <span>{saveCameraInference ? 'SAVE' : "DON'T SAVE"}</span>
-                      </div>
-                      <div className="text-[9px] opacity-80 truncate">
-                        raw + annotated per sequence_001, 002...
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isRecording}
-                      onClick={() => void saveStoragePrefs({ save_offline_inference: !saveOfflineInference })}
-                      className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer disabled:opacity-50 ${saveOfflineInference
-                        ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-[var(--bg-card)] border-[var(--border-color)] text-[var(--text-muted)]'
-                        }`}
-                    >
-                      <div className="flex items-center justify-between text-[10px] font-bold">
-                        <span>Offline Video Save</span>
-                        <span>{saveOfflineInference ? 'SAVE' : "DON'T SAVE"}</span>
-                      </div>
-                      <div className="text-[9px] opacity-80 truncate">
-                        {storagePaths.offline_inference_dir || 'sequence_inference/offline'}
-                      </div>
+                      <span className="text-[10px] font-bold text-[var(--text-secondary)]">Save Live Inference</span>
+                      <span
+                        className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${saveCameraInference
+                          ? 'bg-[var(--accent-pond)]'
+                          : 'bg-slate-300 dark:bg-slate-600'
+                          }`}
+                      >
+                        <span
+                          className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${saveCameraInference
+                            ? 'translate-x-3.5'
+                            : 'translate-x-0.5'
+                            }`}
+                        />
+                      </span>
                     </button>
                   </div>
                 </div>

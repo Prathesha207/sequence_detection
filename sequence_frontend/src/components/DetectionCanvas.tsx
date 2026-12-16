@@ -75,6 +75,7 @@ interface DetectionCanvasProps {
   clearRecording?: () => void;
   cameraError?: string | null;
   cameraConfig?: CameraConfig;
+  onOpenCameraSettings?: () => void;
 }
 
 export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
@@ -128,6 +129,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   clearRecording,
   cameraError,
   cameraConfig,
+  onOpenCameraSettings,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -390,6 +392,13 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
               window.location.reload();
             }
           })}
+          onOpenCameraSettings={onOpenCameraSettings}
+          hasConfiguredCamera={Boolean(cameraConfig?.id)}
+          configuredCameraLabel={
+            cameraConfig?.sourceName
+              ? `${cameraConfig.sourceName}${cameraConfig.ipAddress ? ` (${cameraConfig.ipAddress})` : ''}`
+              : undefined
+          }
           onCanvasClick={handleCanvasClick}
           errorMessage={cameraError}
         />

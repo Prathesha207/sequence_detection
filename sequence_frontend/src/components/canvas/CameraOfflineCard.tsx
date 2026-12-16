@@ -1,10 +1,13 @@
 import React from 'react';
-import { CameraOff, Video, RotateCcw } from 'lucide-react';
+import { CameraOff, Video, RotateCcw, Settings } from 'lucide-react';
 
 
 interface CameraOfflineCardProps {
   onSwitchToVideo: () => void;
   onRetryConnection?: () => void;
+  onOpenCameraSettings?: () => void;
+  hasConfiguredCamera?: boolean;
+  configuredCameraLabel?: string;
   onCanvasClick: (e: React.MouseEvent<HTMLDivElement>) => void;
   errorMessage?: string | null;
 }
@@ -12,25 +15,34 @@ interface CameraOfflineCardProps {
 export const CameraOfflineCard: React.FC<CameraOfflineCardProps> = ({
   onSwitchToVideo,
   onRetryConnection,
+  onOpenCameraSettings,
+  hasConfiguredCamera = false,
+  configuredCameraLabel,
   onCanvasClick,
   errorMessage,
 }) => {
   const isDeviceInUse = Boolean(
-    errorMessage?.toLowerCase().includes('already used') || 
+    errorMessage?.toLowerCase().includes('already used') ||
     errorMessage?.toLowerCase().includes('in use')
   );
 
-  const badgeText = isDeviceInUse 
-    ? 'DEVICE IN USE BY ANOTHER PROCESS' 
-    : (errorMessage ? 'CAMERA UNAVAILABLE' : 'NO OAK CAMERA DETECTED');
+  const badgeText = !hasConfiguredCamera
+    ? 'NO CAMERA CONFIGURED'
+    : isDeviceInUse
+      ? 'DEVICE IN USE BY ANOTHER PROCESS'
+      : (errorMessage ? 'CAMERA CONNECTION FAILED' : 'CAMERA READY TO CONNECT');
 
-  const titleText = isDeviceInUse
-    ? 'Camera Already In Use'
-    : (errorMessage ? 'Camera Connection Failed' : 'OAK-D Hardware Offline');
+  const titleText = !hasConfiguredCamera
+    ? 'No Camera Configured'
+    : isDeviceInUse
+      ? 'Camera Already In Use'
+      : (errorMessage ? 'Camera Disconnected' : 'Connect Camera');
 
-  const descriptionText = isDeviceInUse
-    ? 'Device is already used by another application/process. Make sure to close all applications/processes using the device before starting a new one.'
-    : (errorMessage || 'No Luxonis OAK-D / USB camera is currently connected. Connect a DepthAI device or switch back to Video mode to run inference.');
+  const descriptionText = !hasConfiguredCamera
+    ? 'No camera is saved in the database. Add and connect your USB or PoE OAK camera in Camera Settings to start.'
+    : isDeviceInUse
+      ? 'Device is already used by another application/process. Make sure to close all applications/processes using the device before starting a new one.'
+      : (errorMessage || `${configuredCameraLabel || 'Configured OAK camera'} is ready in database. Click Connect Camera to establish the hardware link.`);
 
   return (
     <div 
@@ -57,6 +69,46 @@ export const CameraOfflineCard: React.FC<CameraOfflineCardProps> = ({
       </p>
 
       <div className="flex flex-wrap items-center justify-center gap-2.5">
+        {!hasConfiguredCamera && onOpenCameraSettings ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenCameraSettings();
+            }}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--btn-primary-bg)] hover:bg-[var(--btn-primary-hover)] text-[var(--btn-primary-text)] font-bold text-xs shadow-xs transition-all cursor-pointer active:scale-95"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span>Add &amp; Connect Camera</span>
+          </button>
+        ) : (
+          onRetryConnection && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRetryConnection();
+              }}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--btn-primary-bg)] hover:bg-[var(--btn-primary-hover)] text-[var(--btn-primary-text)] font-bold text-xs shadow-xs transition-all cursor-pointer active:scale-95"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Connect Camera</span>
+            </button>
+          )
+        )}
+        {hasConfiguredCamera && onOpenCameraSettings && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenCameraSettings();
+            }}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--btn-secondary-bg)] hover:bg-[var(--btn-secondary-hover)] border border-[var(--btn-secondary-border)] text-[var(--btn-secondary-text)] font-semibold text-xs transition-all cursor-pointer active:scale-95"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span>Camera Settings</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={(e) => {
@@ -64,25 +116,11 @@ export const CameraOfflineCard: React.FC<CameraOfflineCardProps> = ({
 
             onSwitchToVideo();
           }}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--btn-primary-bg)] hover:bg-[var(--btn-primary-hover)] text-[var(--btn-primary-text)] font-bold text-xs shadow-xs transition-all cursor-pointer active:scale-95"
+          className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--btn-secondary-bg)] hover:bg-[var(--btn-secondary-hover)] border border-[var(--btn-secondary-border)] text-[var(--btn-secondary-text)] font-semibold text-xs transition-all cursor-pointer active:scale-95"
         >
           <Video className="w-3.5 h-3.5" />
           <span>Switch to Video Mode</span>
         </button>
-        {onRetryConnection && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-  
-              onRetryConnection();
-            }}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--btn-secondary-bg)] hover:bg-[var(--btn-secondary-hover)] border border-[var(--btn-secondary-border)] text-[var(--btn-secondary-text)] font-semibold text-xs transition-all cursor-pointer active:scale-95"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Retry Connection</span>
-          </button>
-        )}
       </div>
     </div>
   );

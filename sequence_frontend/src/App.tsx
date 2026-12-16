@@ -225,6 +225,11 @@ export default function App() {
 
   // ─── 8. Camera Pipeline (startCameraPipeline / stopCameraPipeline) ─
   const startCameraPipeline = async (): Promise<boolean> => {
+    if (!camera.cameraConfig.id) {
+      showToast('error', 'No camera configured in database. Please add and connect a camera first.');
+      setSettingsOpen(true);
+      return false;
+    }
     setDetections([]);
     useInferenceStore.getState().resetStats();
     resetBBoxCache();
@@ -232,7 +237,10 @@ export default function App() {
     addLog('Step 1/3: Starting OAK Camera device (POST /oak/start)...', 'info');
 
     try {
-      const startRes = await cameraService.start();
+      const startRes = await cameraService.start({
+        camera_id: camera.cameraConfig.id,
+        ip_address: camera.cameraConfig.ipAddress || undefined,
+      });
       if (startRes?.status === 'error') throw new Error(startRes.message || 'Camera start failed');
       if (startRes?.camera_settings) {
         camera.applyBackendCameraSettings(startRes.camera_settings, startRes.camera_id);
@@ -1068,6 +1076,7 @@ export default function App() {
                   recordingFormat={camera.effectiveCameraConfig.recordingFormat || 'MP4'}
                   cameraConfig={camera.effectiveCameraConfig}
                   cameraError={camera.cameraError}
+                  onOpenCameraSettings={() => setSettingsOpen(true)}
                 />
               </main>
 
@@ -1123,28 +1132,53 @@ export default function App() {
 
       <CameraSettingsModal
         isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          setSettingsOpen(false);
+          void camera.refreshCameraConfig(true);
+        }}
         config={camera.effectiveCameraConfig}
         isRecording={recording.isRecording || recording.isSaving}
         onSaveConfig={async (cfg) => {
+          if (!cfg.id) {
+            showToast('info', 'Add and connect a camera in DB first to persist camera settings.');
+            return;
+          }
           const safeFocus = (typeof cfg.focus === 'number' && cfg.focus > 0) ? cfg.focus : 120;
           const safeCfg: typeof cfg = { ...cfg, focus: safeFocus };
           camera.setCameraConfig(safeCfg);
           try {
             const payload = {
-              name: cfg.sourceName || 'OAK Camera', ip_address: cfg.ipAddress || undefined,
-              resolution: cfg.resolution, fps: cfg.targetFps,
-              rotation_angle: cfg.rotationAngle ?? 0, control_mode: cfg.controlMode ?? 'auto',
-              exposure: cfg.exposure, gain: cfg.iso ?? cfg.gain, focus: cfg.focus,
-              brightness: cfg.brightness, contrast: cfg.contrast,
-              auto_focus: cfg.autoFocus, auto_exposure: cfg.autoExposure ?? true,
+              name: cfg.sourceName || 'OAK Camera',
+              ip_address: cfg.ipAddress || undefined,
+              resolution: cfg.resolution,
+              fps: cfg.targetFps,
+              rotation_angle: cfg.rotationAngle ?? 0,
+              control_mode: cfg.controlMode ?? 'auto',
+              exposure: cfg.exposure,
+              gain: cfg.iso ?? cfg.gain,
+              focus: safeFocus,
+              brightness: cfg.brightness,
+              contrast: cfg.contrast,
+              auto_focus: cfg.autoFocus ?? false,
+              auto_exposure: cfg.autoExposure ?? false,
               recording_format: cfg.recordingFormat || 'MP4',
             };
-            const savedCamera = cfg.id
-              ? await cameraService.updateCamera(cfg.id, payload)
-              : await cameraService.createCamera(payload);
+            const savedCamera = await cameraService.updateCamera(cfg.id, payload);
             if (savedCamera && savedCamera.id) {
-              camera.setCameraConfig((prev) => ({ ...prev, ...cfg, id: savedCamera.id }));
+              camera.setCameraConfig((prev) => ({ ...prev, ...safeCfg, id: savedCamera.id }));
+            }
+            if (camera.isCameraDeviceActive) {
+              await cameraService.saveCameraControls({
+                camera_id: cfg.id,
+                control_mode: payload.control_mode,
+                exposure: payload.exposure,
+                gain: payload.gain,
+                focus: payload.focus,
+                brightness: payload.brightness,
+                contrast: payload.contrast,
+                auto_exposure: payload.auto_exposure,
+                auto_focus: payload.auto_focus,
+              }).catch(() => {});
             }
             showToast('success', 'Camera settings saved to database');
           } catch (e) {

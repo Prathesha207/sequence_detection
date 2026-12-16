@@ -33,6 +33,7 @@ export function useCameraStatus(
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const wasOnlineRef = useRef<boolean>(false);
+  const autoConnectAttemptedRef = useRef<boolean>(false);
 
   const applyBackendCameraSettings = useCallback((settings: any, cameraId?: number | null) => {
     if (!settings || typeof settings !== 'object') return;
@@ -80,12 +81,49 @@ export function useCameraStatus(
           if (!silent) {
             addLog(`Loaded camera "${activeCamera.name}" from database [${activeCamera.resolution || '1080p'} @ ${activeCamera.fps || 30}fps]`, 'info');
           }
+          // On initial startup, if a camera is configured in DB, check/connect it cleanly once
+          if (!silent && !autoConnectAttemptedRef.current && activeCamera.id) {
+            autoConnectAttemptedRef.current = true;
+            try {
+              const healthRes = await cameraService.health();
+              if (!healthRes?.connected && !healthRes?.running) {
+                const startRes = await cameraService.start({
+                  camera_id: activeCamera.id,
+                  ip_address: activeCamera.ip_address || undefined,
+                });
+                if (startRes?.status === 'started' || startRes?.status === 'already_running') {
+                  if (startRes?.camera_settings) {
+                    applyBackendCameraSettings(startRes.camera_settings, startRes.camera_id);
+                  }
+                  wasOnlineRef.current = true;
+                  setCameraConfig((prev) => ({ ...prev, connected: true }));
+                  setIsCameraDeviceActive(true);
+                  setCameraConnected(true);
+                  setCameraError(null);
+                } else if (startRes?.status === 'error' && startRes?.message) {
+                  setCameraError(startRes.message);
+                }
+              }
+            } catch {
+              // Hardware may simply be unplugged on startup; leave offline card ready
+            }
+          }
+          return activeCamera;
         }
+      } else {
+        autoConnectAttemptedRef.current = true;
+        setCameraConfig({
+          ...DEFAULT_CAMERA_CONFIG,
+          id: undefined,
+          ipAddress: '',
+          connected: false,
+        });
       }
     } catch (err) {
       console.warn("Could not fetch camera from database (backend may still be initializing):", err);
     }
-  }, [addLog]);
+    return null;
+  }, [addLog, applyBackendCameraSettings]);
 
   // Automatically fetch latest saved camera from database on mount / refresh
   useEffect(() => {
@@ -169,6 +207,13 @@ export function useCameraStatus(
   }), [cameraConfig, isCameraDeviceActive]);
 
   const startCameraStream = async () => {
+    if (!cameraConfig.id) {
+      const msg = 'No camera configured in database. Add and connect a camera in Settings first.';
+      setCameraError(msg);
+      showToast('error', msg);
+      addLog(msg, 'warn');
+      return;
+    }
     setCameraStartingState('waking_camera');
     try {
       setCameraError(null);

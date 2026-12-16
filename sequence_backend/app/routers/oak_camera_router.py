@@ -32,7 +32,7 @@ class StartCameraPayload(BaseModel):
 
 @router.post("/start")
 async def start_camera(payload: Optional[StartCameraPayload] = None, db: Session = Depends(get_db)):
-    """App startup — connect device and build pipeline."""
+    """Connect device configured in DB and build pipeline. Never auto-creates DB rows."""
     camera = None
     if payload and payload.camera_id:
         camera = db.query(Camera).filter(Camera.id == payload.camera_id).first()
@@ -43,43 +43,9 @@ async def start_camera(payload: Optional[StartCameraPayload] = None, db: Session
         camera = camera_service.get_camera_config(db)
 
     if not camera or not camera.ip_address:
-        try:
-            target_id = payload.ip_address if payload and payload.ip_address else ""
-            device_info = oak_camera_service._resolve_device_info(target_id)
-            mxid = str(getattr(device_info, "mxid", "") or "")
-            name = str(getattr(device_info, "name", "") or "")
-            desc_name = ""
-            try:
-                desc = device_info.getXLinkDeviceDesc()
-                desc_name = str(getattr(desc, "name", "") or "")
-            except Exception:
-                pass
-            resolved_ip = desc_name or name or mxid or "usb"
-            protocol = str(getattr(device_info, "protocol", "")).lower()
-            is_usb = "usb" in protocol or "usb" in resolved_ip.lower()
-            cam_name = f"OAK-D USB ({mxid[:8]})" if is_usb and mxid else (f"OAK IP Camera ({resolved_ip})" if not is_usb else "OAK Camera")
-
-            existing = db.query(Camera).filter(Camera.ip_address == resolved_ip).first()
-            if existing:
-                camera = existing
-                camera.is_enabled = True
-                db.commit()
-                db.refresh(camera)
-            else:
-                from app.schemas.camera_schema import CameraCreate
-                new_cam = CameraCreate(
-                    name=cam_name,
-                    ip_address=resolved_ip,
-                    resolution="1920x1080",
-                    fps=30,
-                    control_mode="manual",
-                    is_enabled=True,
-                )
-                camera = camera_service.create_camera(db, new_cam)
-        except Exception as e:
-            logger.warning(f"[OAK DEVICE ENUM] {e}")
-            realtime_log_service.add_log("camera", "WARN", f"No camera connected: {e}", "warning")
-            return {"status": "error", "message": f"No camera connected: {str(e)}"}
+        msg = "No camera configured in database. Please add and connect a camera in Camera Settings."
+        realtime_log_service.add_log("camera", "WARN", msg, "warning")
+        return {"status": "error", "error_code": "NO_CAMERA_CONFIGURED", "message": msg}
 
     try:
         result = await oak_camera_service.start(camera)
@@ -514,23 +480,25 @@ class InferenceStartBody(BaseModel):
 @router.post("/inference/start/{session_id}")
 async def start_inference(session_id: str, body: InferenceStartBody = InferenceStartBody()):
     try:
-        # If camera device is not running and offline is False, auto-start camera from DB or default USB
+        # If camera device is not running and offline is False, auto-start ONLY if DB has a configured camera
         if not body.offline and not oak_camera_service._is_running:
+            from app.core.database import SessionLocal
+            from app.services import camera_service
+            db = SessionLocal()
+            cam = None
             try:
-                from app.core.database import SessionLocal
-                from app.services import camera_service
-                db = SessionLocal()
-                cam = None
-                try:
-                    cam = camera_service.get_camera_config(db)
-                except Exception:
-                    pass
-                finally:
-                    db.close()
-                logger.info(f"[INFERENCE] Auto-starting camera before inference (config={cam})")
-                await oak_camera_service.start(cam)
-            except Exception as e:
-                logger.warning(f"[INFERENCE] Auto-start camera for inference failed: {e}")
+                cam = camera_service.get_camera_config(db)
+            finally:
+                db.close()
+            if not cam or not cam.ip_address:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No camera configured in database. Please add and connect a camera in Camera Settings.",
+                )
+            logger.info(f"[INFERENCE] Starting configured DB camera before inference (id={cam.id}, ip={cam.ip_address})")
+            start_res = await oak_camera_service.start(cam)
+            if isinstance(start_res, dict) and start_res.get("status") == "error":
+                raise HTTPException(status_code=400, detail=start_res.get("message", "Camera connection failed"))
 
         loop = asyncio.get_running_loop()
         # Resolve legacy videoId field as videoPath so old frontend builds still work

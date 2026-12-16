@@ -414,7 +414,6 @@ class RealTrainingService:
             "workspace_dir": str(ws_util.resolve_workspace_dir(saved_out)),
             "default_output_dir": self.get_default_output_dir(),
             "save_camera_inference": store.get_bool_pref("save_camera_inference", True),
-            "save_offline_inference": store.get_bool_pref("save_offline_inference", True),
             "storage_paths": self.get_storage_paths(),
             "wheel_config": seqtrain.read_wheel_config(),
             "detection_setup": self.check_detection_setup(),
@@ -424,7 +423,6 @@ class RealTrainingService:
         self,
         raw_root: str,
         save_camera_inference: Optional[bool] = None,
-        save_offline_inference: Optional[bool] = None,
     ) -> Dict[str, Any]:
         cleaned = (raw_root or "").strip()
         try:
@@ -433,8 +431,6 @@ class RealTrainingService:
             store.save_output_root(cleaned)
             if save_camera_inference is not None:
                 store.save_bool_pref("save_camera_inference", bool(save_camera_inference))
-            if save_offline_inference is not None:
-                store.save_bool_pref("save_offline_inference", bool(save_offline_inference))
             seqinf.set_data_home(str(ws) if cleaned else None)
             return {
                 "ok": True,
@@ -442,7 +438,6 @@ class RealTrainingService:
                 "workspace_dir": str(ws),
                 "inference_dir": str(get_inference_base_dir()),
                 "save_camera_inference": store.get_bool_pref("save_camera_inference", True),
-                "save_offline_inference": store.get_bool_pref("save_offline_inference", True),
                 "storage_paths": self.get_storage_paths(),
             }
         except Exception as e:
@@ -452,16 +447,12 @@ class RealTrainingService:
     def set_save_preferences(
         self,
         save_camera_inference: Optional[bool] = None,
-        save_offline_inference: Optional[bool] = None,
     ) -> Dict[str, Any]:
         if save_camera_inference is not None:
             store.save_bool_pref("save_camera_inference", bool(save_camera_inference))
-        if save_offline_inference is not None:
-            store.save_bool_pref("save_offline_inference", bool(save_offline_inference))
         return {
             "ok": True,
             "save_camera_inference": store.get_bool_pref("save_camera_inference", True),
-            "save_offline_inference": store.get_bool_pref("save_offline_inference", True),
             "storage_paths": self.get_storage_paths(),
         }
 

@@ -1405,7 +1405,16 @@ class OakCameraService:
 
         # Sync runtime & hardware state with any explicit values passed by the Save button
         if target_mode == "auto":
-            self.reset_controls()
+            self.update_controls(
+                exposure=exposure if exposure is not None else 16,
+                gain=gain if gain is not None else 400,
+                focus=focus if focus is not None else 120,
+                brightness=brightness if brightness is not None else 0,
+                contrast=contrast if contrast is not None else 50,
+                auto_focus=False,
+                auto_exposure=False,
+                control_mode="auto",
+            )
         elif any(v is not None for v in (target_mode, exposure, gain, focus, brightness, contrast, auto_exposure, auto_focus)):
             self.update_controls(
                 exposure=exposure,
@@ -2384,7 +2393,14 @@ class OakCameraService:
     # ==================== App Lifecycle (connect / disconnect) ====================
 
     async def start(self, config) -> dict:
-        """App startup — connect device and build pipeline only. Does NOT start capture threads."""
+        """App startup — connect configured DB device and build pipeline. Does NOT auto-fallback across devices."""
+        if config is None or not getattr(config, "ip_address", None):
+            return {
+                "status": "error",
+                "error_code": "NO_CAMERA_CONFIGURED",
+                "message": "No camera configured in database. Please add and connect a camera in Camera Settings.",
+            }
+
         async with self._lifecycle_lock:
             if self._is_running:
                 logger.info("[START] Pipeline already running")
@@ -2397,27 +2413,13 @@ class OakCameraService:
             try:
                 if not self.is_connected:
                     if not await self.connect(config.ip_address):
-                        # If device is already in use by another process, do NOT attempt USB fallback
-                        # as it will only repeat the exact same failure and spam logs.
                         if "already used" in (self._last_connection_error or "").lower() or "in use" in (self._last_connection_error or "").lower():
                             return {
                                 "status": "error",
                                 "message": self._last_connection_error or "Device is already used by another application/process. Make sure to close all applications/processes using the device before starting a new one.",
                                 "error_code": "DEVICE_IN_USE",
                             }
-
-                        # Older databases may select a locked/unavailable
-                        # network camera as the newest row. Prefer a local USB
-                        # OAK when one is available so startup still works.
-                        selected = str(config.ip_address or "").strip().lower()
-                        if selected not in {"", "usb", "auto", "127.0.0.1", "localhost"}:
-                            logger.warning(
-                                f"[START] Could not connect to {config.ip_address}; trying USB OAK"
-                            )
-                            if not await self.connect("usb"):
-                                return {"status": "error", "message": self._last_connection_error or "Device connection failed"}
-                        else:
-                            return {"status": "error", "message": self._last_connection_error or "Device connection failed"}
+                        return {"status": "error", "message": self._last_connection_error or f"Could not connect to camera {config.ip_address}"}
 
                 self.current_brightness = int(config.brightness or 0)
                 self.current_contrast = int(config.contrast if config.contrast is not None and config.contrast != 0 else 50)

@@ -106,16 +106,12 @@ async def upload_video(
         except RuntimeError as e:
             return JSONResponse(status_code=409, content={"message": str(e)})
 
-        from app.core.app_paths import get_bool_setting
-        save_offline = get_bool_setting("save_offline_inference", True)
-        if save_offline:
-            try:
-                from app.core.app_paths import get_ml_output_dir
-                base_output_dir = str(get_ml_output_dir())
-            except Exception:
-                base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_output")
-        else:
-            base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_tmp")
+        # Save uploaded video directly into its dedicated session folder under guaranteed writable output directory
+        try:
+            from app.core.app_paths import get_ml_output_dir
+            base_output_dir = str(get_ml_output_dir())
+        except Exception:
+            base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_output")
         session_dir = os.path.join(base_output_dir, session_id)
         os.makedirs(session_dir, exist_ok=True)
         
@@ -506,17 +502,11 @@ async def start_video_inference(
     session_id: str,
     background_tasks: BackgroundTasks,
     model_name: Optional[str] = None,
-    save_results: Optional[bool] = None,
 ):
     try:
         session = await _ensure_session_exists(session_id)
         if not session:
             return JSONResponse(status_code=404, content={"message": "Session not found."})
-        if save_results is not None:
-            session["save_results"] = bool(save_results)
-        elif "save_results" not in session:
-            from app.core.app_paths import get_bool_setting
-            session["save_results"] = get_bool_setting("save_offline_inference", True)
 
         if model_name and model_name.strip():
             from app.ml import sequence_inference as seqinf

@@ -78,21 +78,18 @@ def get_training_config():
 
 @router.post("/output-folder")
 def save_training_output_folder(payload: Dict[str, Any] = Body(...)):
-    """Save output folder & inference save preferences in SQLite DB."""
+    """Save output folder & camera save preference in SQLite DB."""
     try:
         raw_out = (payload.get("output_dir") or "").strip() if "output_dir" in payload else None
         save_cam = payload.get("save_camera_inference") if "save_camera_inference" in payload else None
-        save_off = payload.get("save_offline_inference") if "save_offline_inference" in payload else None
         if raw_out is not None:
             res = training_service.set_saved_output_root(
                 raw_out,
                 save_camera_inference=save_cam,
-                save_offline_inference=save_off,
             )
         else:
             res = training_service.set_save_preferences(
                 save_camera_inference=save_cam,
-                save_offline_inference=save_off,
             )
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error", "Invalid output folder"))
