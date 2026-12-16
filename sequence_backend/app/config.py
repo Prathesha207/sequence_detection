@@ -1,6 +1,8 @@
+import json
 from pathlib import Path
 import os
 import sys
+import tempfile
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import field_validator
 
@@ -48,7 +50,90 @@ if settings.HF_TOKEN and settings.HF_TOKEN.strip():
 os.environ.setdefault("HF_HUB_OFFLINE", "0")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-# Ensure sop_sequence inference & training always share app/ml/config/config.json (e.g. sam2_weights)
-ML_CONFIG_PATH = Path(__file__).resolve().parent / "ml" / "config" / "config.json"
+def _get_user_data_dir() -> Path:
+    if sys.platform == "win32":
+        root = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
+        base = Path(root or Path.home())
+        return base / "Sequence-Detection"
+    xdg = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    return xdg / "sequence-detection"
+
+
+def _is_writable_dir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write_test"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _prepare_runtime_ml_config() -> Path:
+    """Resolve portable ML config paths for Windows, Linux, and frozen bundles."""
+    static_cfg = Path(__file__).resolve().parent / "ml" / "config" / "config.json"
+    if not static_cfg.is_file():
+        return static_cfg
+
+    try:
+        cfg = json.loads(static_cfg.read_text(encoding="utf-8-sig"))
+        if not isinstance(cfg, dict):
+            return static_cfg
+    except Exception:
+        return static_cfg
+
+    train_model_dir = Path(__file__).resolve().parent / "ml" / "train_model"
+
+    def _resolve_rel(raw_val: str) -> Path:
+        p = Path(raw_val).expanduser()
+        return p if p.is_absolute() else (static_cfg.parent / p).resolve()
+
+    raw_weights = str(cfg.get("sam2_weights") or "").strip()
+    resolved_weights: Path | None = None
+    for cand in (
+        [_resolve_rel(raw_weights)] if raw_weights else []
+    ) + [train_model_dir / "sam2.1_hiera_large.pt"]:
+        if cand.is_file():
+            resolved_weights = cand.resolve()
+            break
+
+    if resolved_weights is not None:
+        cfg["sam2_weights"] = str(resolved_weights)
+        os.environ.setdefault("SOP_SAM2_WEIGHTS", str(resolved_weights))
+    else:
+        cfg["sam2_weights"] = ""
+
+    det = cfg.get("detection") if isinstance(cfg.get("detection"), dict) else {}
+    raw_sam2_folder = str(det.get("sam2_folder") or "").strip()
+    resolved_folder: Path | None = None
+    for cand in (
+        [_resolve_rel(raw_sam2_folder)] if raw_sam2_folder else []
+    ) + [train_model_dir]:
+        if cand.is_dir() and ((cand / "sam2.1_hiera_large.pt").is_file() or _is_writable_dir(cand)):
+            resolved_folder = cand.resolve()
+            break
+
+    if resolved_folder is None:
+        resolved_folder = _get_user_data_dir() / "sam2_models"
+        resolved_folder.mkdir(parents=True, exist_ok=True)
+
+    det["sam2_folder"] = str(resolved_folder)
+    cfg["detection"] = det
+
+    runtime_payload = json.dumps(cfg, indent=2)
+    for runtime_dir in (_get_user_data_dir(), Path(tempfile.gettempdir()) / "sequence-detection"):
+        runtime_cfg = runtime_dir / "runtime_ml_config.json"
+        try:
+            runtime_dir.mkdir(parents=True, exist_ok=True)
+            runtime_cfg.write_text(runtime_payload, encoding="utf-8")
+            return runtime_cfg
+        except Exception:
+            continue
+    return static_cfg
+
+
+# Ensure sop_sequence inference & training always share resolved config paths
+ML_CONFIG_PATH = _prepare_runtime_ml_config()
 if ML_CONFIG_PATH.is_file():
     os.environ["SOP_SEQUENCE_CONFIG"] = str(ML_CONFIG_PATH)

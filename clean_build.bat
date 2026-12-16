@@ -18,7 +18,7 @@ timeout /t 1 /nobreak >nul
 
 REM ── 2. Clear Python bytecache ──
 echo [2/6] Clearing Python bytecache...
-pushd sequence_backend
+pushd sequence_backend\app
 for /d /r %%d in (__pycache__) do (
     if exist "%%d" rd /s /q "%%d" 2>nul
 )
@@ -29,9 +29,7 @@ REM ── 3. Clear PyInstaller build artifacts ──
 echo [3/6] Clearing PyInstaller build artifacts...
 if exist "sequence_backend\build" rd /s /q "sequence_backend\build"
 if exist "sequence_backend\dist" rd /s /q "sequence_backend\dist"
-if exist "sequence_backend\backend.spec" (
-    echo     Keeping backend.spec (needed by build)
-)
+if exist "sequence_backend\backend.spec" del /f /q "sequence_backend\backend.spec"
 
 REM ── 4. Clear Electron / Vite build artifacts ──
 echo [4/6] Clearing Electron and Vite build artifacts...

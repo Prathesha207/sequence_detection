@@ -1,10 +1,10 @@
 {
   "fps": 30.0,
   "kind": "TCN",
-  "sam2_weights": "D:/sequence_detection/sequence_backend/app/ml/train_model/sam2.1_hiera_large.pt",
+  "sam2_weights": "../train_model/sam2.1_hiera_large.pt",
   "detection": {
     "python": "",
-    "sam2_folder": "D:/sequence_detection/sequence_backend/app/ml/train_model",
+    "sam2_folder": "../train_model",
     "primary": "sam3_follow",
     "fallback": "",
     "fps": 5.0,

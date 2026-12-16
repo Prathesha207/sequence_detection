@@ -34,7 +34,7 @@ depthai>=3.5.0
 imageio-ffmpeg>=0.6.0
 pyinstaller>=6.5.0
 
-# --- Unified ML Training & Inference (sop_sequence 1.0.15) ---
+# --- Unified ML Training & Inference (sop_sequence) ---
 ultralytics==8.4.48
 timm==1.0.26
 transformers==5.12.1

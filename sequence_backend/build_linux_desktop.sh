@@ -38,6 +38,7 @@ if [[ ! -f "$FRONTEND_DIR/package.json" ]]; then
   exit 1
 fi
 
+IS_FRESH_VENV=0
 if [[ -d "$BACKEND_DIR/.venv" && -x "$BACKEND_DIR/.venv/bin/python" ]]; then
   echo "Using verified backend virtual environment ($BACKEND_DIR/.venv)..."
   VENV_DIR="$BACKEND_DIR/.venv"
@@ -45,10 +46,13 @@ else
   PYTHON_BIN="$(command -v python3.10 || command -v python3)"
   echo "Creating Linux build virtual environment ($VENV_DIR) using $PYTHON_BIN..."
   "$PYTHON_BIN" -m venv --system-site-packages "$VENV_DIR"
+  IS_FRESH_VENV=1
 fi
 
 source "$VENV_DIR/bin/activate"
-python -m pip install --upgrade pip setuptools wheel
+if [[ "$IS_FRESH_VENV" -eq 1 ]]; then
+  python -m pip install --upgrade pip setuptools wheel
+fi
 
 # 1. Install PyTorch 2.11.0 + TorchVision 0.26.0 FIRST
 USE_CUDA_BUILD=0
@@ -76,28 +80,55 @@ else
     || python -m pip install --prefer-binary torch torchvision
 fi
 
-# 2. Install backend + unified ML requirements + SAM2
-if [[ "$USE_CUDA_BUILD" -eq 1 && "$MACHINE_ARCH" != "aarch64" && "$MACHINE_ARCH" != "arm64" ]]; then
-  python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
+# 2. Install backend + unified ML requirements + SAM2 (only when missing)
+DEPS_OK="$(python -c "
+import importlib.util as u
+pkgs = [
+    'fastapi', 'uvicorn', 'sqlalchemy', 'depthai', 'imageio_ffmpeg', 'PyInstaller',
+    'ultralytics', 'cv2', 'mediapipe', 'yaml', 'timm', 'transformers', 'tokenizers',
+    'accelerate', 'qwen_vl_utils', 'av', 'safetensors', 'huggingface_hub',
+    'scipy', 'sklearn', 'openpyxl', 'PIL'
+]
+print('OK' if all(u.find_spec(p) is not None for p in pkgs) else 'MISSING')
+" 2>/dev/null || echo 'MISSING')"
+if [[ "$DEPS_OK" != "OK" ]]; then
+  if [[ "$USE_CUDA_BUILD" -eq 1 && "$MACHINE_ARCH" != "aarch64" && "$MACHINE_ARCH" != "arm64" ]]; then
+    python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
+  else
+    TMP_REQ="$(mktemp)"
+    grep -Ev '^\s*(--extra-index-url|torch==|torchvision==)' "$BACKEND_DIR/requirements.txt" > "$TMP_REQ"
+    python -m pip install --prefer-binary -r "$TMP_REQ"
+    rm -f "$TMP_REQ"
+  fi
 else
-  TMP_REQ="$(mktemp)"
-  grep -Ev '^\s*(--extra-index-url|torch==|torchvision==)' "$BACKEND_DIR/requirements.txt" > "$TMP_REQ"
-  python -m pip install --prefer-binary -r "$TMP_REQ"
-  rm -f "$TMP_REQ"
+  echo "Backend and ML dependencies already installed."
 fi
 
-export SAM2_BUILD_CUDA=0
-python -m pip install --no-build-isolation "git+https://github.com/facebookresearch/sam2.git"
-python -m pip uninstall -y opencv-contrib-python 2>/dev/null || true
-python -m pip install --force-reinstall --no-deps opencv-python==4.13.0.92
+if ! python -c "import sam2" 2>/dev/null; then
+  export SAM2_BUILD_CUDA=0
+  python -m pip install --no-build-isolation "git+https://github.com/facebookresearch/sam2.git"
+else
+  echo "sam2 already installed."
+fi
+OCV_OK="$(python -c "import cv2, importlib.metadata as md; names = {d.metadata.get('Name','').lower(): d.version for d in md.distributions()}; print('OK' if ('opencv-contrib-python' not in names and names.get('opencv-python')=='4.13.0.92') else 'FIX')" 2>/dev/null || echo 'FIX')"
+if [[ "$OCV_OK" != "OK" ]]; then
+  python -m pip uninstall -y opencv-contrib-python 2>/dev/null || true
+  python -m pip install --force-reinstall --no-deps opencv-python==4.13.0.92
+fi
 
 # 3. Install bundled sop_sequence wheel
 SOP_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'sop_sequence-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
 [[ -n "$SOP_WHEEL" ]] || { echo "The bundled sop_sequence wheel is missing from app/ml/whl."; exit 1; }
-python -m pip install --no-deps --force-reinstall --no-cache-dir "$SOP_WHEEL"
+TARGET_WHL_VER="$(basename "$SOP_WHEEL" | sed -nE 's/^sop_sequence-([0-9]+(\.[0-9]+)*).*/\1/p')"
+INSTALLED_SOP_VER="$(python -c "import importlib.metadata as md, sop_sequence; from sop_sequence import infer, train; print(md.version('sop-sequence'))" 2>/dev/null || true)"
+if [[ -z "$TARGET_WHL_VER" || "$INSTALLED_SOP_VER" != "$TARGET_WHL_VER" ]]; then
+  python -m pip install --no-deps --force-reinstall --no-cache-dir "$SOP_WHEEL"
+else
+  echo "Bundled sop_sequence ($INSTALLED_SOP_VER) already installed."
+fi
 
 cd "$BACKEND_DIR"
-rm -rf "$BACKEND_DIR/build" "$BACKEND_DIR/dist"
+rm -rf "$BACKEND_DIR/build" "$BACKEND_DIR/dist" "$BACKEND_DIR/backend.spec"
 
 DATA_ARGS=()
 for DATA_DIR in "app/ml/config" "app/ml/weights" "app/ml/model"; do
@@ -106,6 +137,7 @@ for DATA_DIR in "app/ml/config" "app/ml/weights" "app/ml/model"; do
   fi
 done
 
+export YOLO_AUTOINSTALL=false
 pyinstaller --noconfirm --clean --onedir --name backend "$BACKEND_DIR/run.py" \
   --distpath "$BACKEND_DIR/dist" \
   --workpath "$BACKEND_DIR/build" \

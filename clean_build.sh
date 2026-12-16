@@ -21,7 +21,7 @@ find "$SCRIPT_DIR/sequence_backend/app" -type d -name "__pycache__" -exec rm -rf
 find "$SCRIPT_DIR/sequence_backend/app" -type f -name "*.pyc" -delete 2>/dev/null || true
 
 echo "[3/5] Clearing PyInstaller build artifacts..."
-rm -rf "$SCRIPT_DIR/sequence_backend/build" "$SCRIPT_DIR/sequence_backend/dist"
+rm -rf "$SCRIPT_DIR/sequence_backend/build" "$SCRIPT_DIR/sequence_backend/dist" "$SCRIPT_DIR/sequence_backend/backend.spec"
 
 echo "[4/5] Clearing Electron and Vite build artifacts..."
 rm -rf "$SCRIPT_DIR/sequence_frontend/dist" "$SCRIPT_DIR/sequence_frontend/dist_app"
