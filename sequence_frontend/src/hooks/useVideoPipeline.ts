@@ -2,6 +2,7 @@ import { useState, useEffect, type MutableRefObject } from 'react';
 import type { StreamSourceType, LogEntry } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
+import { useTrainingStore } from '../store/trainingStore';
 import { loadModelSteps } from '../utils/modelService';
 import { resetBBoxCache } from '../utils/mlDataMapper';
 import { clearVideoSessionState, loadSessionState, saveSessionState } from '../utils/sessionPersistence';
@@ -45,15 +46,16 @@ export function useVideoPipeline({
   const [initialUploadFile, setInitialUploadFile] = useState<File | undefined>();
 
   // Dedicated state for camera recording sessions (kept inside Camera Inference Area)
-  const [cameraRecordSessionId, setCameraRecordSessionId] = useState<string | null>(null);
-  const [cameraRecordUrl, setCameraRecordUrl] = useState<string | undefined>(undefined);
-  const [cameraRecordName, setCameraRecordName] = useState<string | undefined>(undefined);
+  const [cameraRecordSessionId, setCameraRecordSessionId] = useState<string | null>(_session?.cameraRecordSessionId ?? null);
+  const [cameraRecordUrl, setCameraRecordUrl] = useState<string | undefined>(_session?.cameraRecordUrl);
+  const [cameraRecordName, setCameraRecordName] = useState<string | undefined>(_session?.cameraRecordName);
 
   const clearCameraRecording = () => {
     const prevRecId = cameraRecordSessionId;
     setCameraRecordSessionId(null);
     setCameraRecordUrl(undefined);
     setCameraRecordName(undefined);
+    saveSessionState({ cameraRecordSessionId: null, cameraRecordUrl: undefined, cameraRecordName: undefined, isRunning: false });
     setVideoDimensions(null);
     setIsRunning(false);
     setIsStarting(false);
@@ -69,10 +71,17 @@ export function useVideoPipeline({
     addLog('Camera recording cleared • Returned to live camera feed.', 'info');
   };
 
-  // Persist video session state on every change so Ctrl+R can reconnect
+  // Persist video & camera-recording session state on every change so Ctrl+R can reconnect
   useEffect(() => {
-    saveSessionState({ videoSessionId: videoSessionId ?? null, customVideoUrl, customVideoName });
-  }, [videoSessionId, customVideoUrl, customVideoName]);
+    saveSessionState({
+      videoSessionId: videoSessionId ?? null,
+      customVideoUrl,
+      customVideoName,
+      cameraRecordSessionId: cameraRecordSessionId ?? null,
+      cameraRecordUrl,
+      cameraRecordName,
+    });
+  }, [videoSessionId, customVideoUrl, customVideoName, cameraRecordSessionId, cameraRecordUrl, cameraRecordName]);
 
   // Custom uploaded video handler (Directly in video canvas)
   const handleVideoUploaded = async (
@@ -226,8 +235,11 @@ export function useVideoPipeline({
       if (selectedModel) {
         await loadModelSteps(selectedModel);
       }
-      const query = selectedModel ? `?model_name=${encodeURIComponent(selectedModel)}` : '';
-      const response = await fetch(`${getApiBaseUrl()}/video/start/${sid}${query}`, { method: 'POST' });
+      const saveOffline = useTrainingStore.getState().saveOfflineInference;
+      const params = new URLSearchParams();
+      if (selectedModel) params.set('model_name', selectedModel);
+      params.set('save_results', String(saveOffline));
+      const response = await fetch(`${getApiBaseUrl()}/video/start/${sid}?${params.toString()}`, { method: 'POST' });
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.detail || body.message || 'Unable to start inference');

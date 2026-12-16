@@ -7,31 +7,19 @@ export type TrainingJobStatus =
   | 'failed'
   | 'stopped';
 
+export type TrainingRoi = [number, number, number, number];
+
 export interface TrainingStepItem {
   id: number;
   action_query: string;
   part: string;
-  count: number;
-  description?: string;
-}
-
-export interface TrainingDetectorOption {
-  type?: string;
-  name: string;
-  path: string;
-  conf?: number;
-  imgsz?: number;
-  enabled?: boolean;
-  task?: string;
-  classes: string[];
-  use_for?: string;
 }
 
 export interface TrainingHyperparams {
   model_name: string;
   prompt: string;
-  base_detector: string;
   output_dir: string;
+  roi: TrainingRoi | null;
 }
 
 export interface TrainingVideoMetadata {
@@ -43,27 +31,26 @@ export interface TrainingVideoMetadata {
   sizeFormatted: string;
 }
 
-export interface TrainingEpochMetric {
-  epoch: number;
-  iter?: number;
-  label?: string;
-  train_loss: number;
-  val_loss?: number | null;
-  accuracy?: number | null;
-  step_accuracy?: number | null;
-  learning_rate?: number;
-  timestamp: number;
-}
-
 export interface TrainingStageInfo {
   id: number;
   key: string;
   title: string;
   description: string;
-  status: 'pending' | 'active' | 'done' | 'failed';
+  phase?: string;
+  ml_stage?: number | string;
+  status: 'pending' | 'active' | 'done' | 'failed' | 'warning';
   duration_seconds?: number | null;
   estimated_seconds?: number | null;
+  stage_eta_seconds?: number | null;
   sub_progress?: number | null;
+}
+
+export interface DetectionSetupStatus {
+  ok: boolean;
+  message: string;
+  python?: string;
+  root?: string;
+  external_config?: string;
 }
 
 export interface TrainingJobState {
@@ -73,13 +60,17 @@ export interface TrainingJobState {
   total_epochs: number;
   progress_percent: number;
   train_loss: number;
-  val_loss?: number | null;
   accuracy?: number | null;
   eta_seconds: number;
   stage_eta_seconds?: number | null;
+  estimated_total_seconds?: number | null;
+  estimated_detector_seconds?: number | null;
+  estimated_sequence_seconds?: number | null;
+  detected_objects?: string[];
+  detect_warnings?: string[];
+  roi?: TrainingRoi | null;
   elapsed_seconds: number;
   logs: string[];
-  metrics_history: TrainingEpochMetric[];
   steps?: TrainingStepItem[];
   stages?: TrainingStageInfo[];
   selected_video: string | null;

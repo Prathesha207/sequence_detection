@@ -539,16 +539,18 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         />
       )}
 
-      {/* Left-Side Vertical Camera Toolbar (Stream / Record / Stop Stream) */}
+      {/* Left-Side Vertical Camera Toolbar (Stream / Record / Start Inference / Stop Stream) */}
       {!isOverlayShowing && isCameraSource && isCameraConnected && isStreaming && !hasCameraRecording && !isRunning && (
         <CameraLeftToolbar
           isStreaming={isStreaming}
           isRecording={isRecording}
           isSavingRecording={isSavingRecording}
           recordingDuration={recordingDuration}
+          isStartingInference={isStarting}
           onStartStream={onStartStream}
           onStopStream={onStopStream}
           onToggleRecording={onToggleRecording}
+          onStartInference={onToggleRunning}
           recordTooltip="Record Camera Stream"
         />
       )}

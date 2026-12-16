@@ -20,9 +20,8 @@ export async function loadModelSteps(modelName: string): Promise<boolean> {
       if (Array.isArray(steps) && steps.length > 0) {
         useInferenceStore.getState().setStats({
           model: modelName,
-          state: 'IDLE',
+          ml_status: null,
           status_color: null,
-          status_bar: null,
           steps: steps.map((s) => ({
             id: s.step,
             step: s.step,
@@ -59,9 +58,8 @@ export async function selectAndLoadModel(
     useInferenceStore.getState().setActiveModel('');
     useInferenceStore.getState().setStats({
       model: '',
-      state: 'IDLE',
+      ml_status: null,
       status_color: null,
-      status_bar: null,
       steps: [],
       steps_total: 0,
       sequence: [],
@@ -105,9 +103,8 @@ export async function selectAndLoadModel(
     if (loadedSteps && loadedSteps.length > 0) {
       useInferenceStore.getState().setStats({
         model: resolvedName,
-        state: 'IDLE',
+        ml_status: null,
         status_color: null,
-        status_bar: null,
         steps: loadedSteps.map((s) => ({
           id: s.step,
           step: s.step,
@@ -138,9 +135,8 @@ export async function selectAndLoadModel(
   // For video mode: keep steps empty until video is uploaded
   useInferenceStore.getState().setStats({
     model: resolvedName,
-    state: 'IDLE',
+    ml_status: null,
     status_color: null,
-    status_bar: null,
     steps: [],
     steps_total: 0,
     sequence: [],

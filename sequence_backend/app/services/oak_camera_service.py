@@ -2,6 +2,8 @@ import asyncio
 import os
 import threading
 import time
+from collections import deque
+from datetime import datetime
 from queue import Queue, Empty, Full
 from typing import Any
 
@@ -111,9 +113,15 @@ class OakCameraService:
         self._inference_thread: threading.Thread | None = None
         self._inference_watchdog_thread: threading.Thread | None = None
         self._inference_stop = threading.Event()
+        self._inference_cleanup_event = threading.Event()
+        self._inference_cleanup_event.set()
+        self._inference_lifecycle_lock = threading.Lock()
+        self._inference_run_id: int = 0
         self._inference_result_queue: asyncio.Queue | None = None
         self._inference_loop: asyncio.AbstractEventLoop | None = None
         self._inference_session_id: str | None = None
+        self._inference_save_results: bool = True
+        self._inference_continuous: bool = True
 
         # ---- Offline inference ----
         self._offline_thread: threading.Thread | None = None
@@ -1477,20 +1485,50 @@ class OakCameraService:
     # ==================== Inference ====================
     # Sequence Analyzer Worker — runs continuous SOP Sequence inference.
 
-    def _inference_worker(self, session_id: str) -> None:
-        from app.ml.camera_inference_service import run_inference
+    def _inference_worker(self, session_id: str, run_id: int = 0) -> None:
+        from app.core.app_paths import get_camera_inference_base_dir
+        from app.services.inference.camera_inference_service import (
+            clear_session,
+            complete_and_restart_cycle,
+            finish_session,
+            render_verdict_card,
+            run_inference,
+        )
         from app.services.inference_recording_service import InferenceRecorder
 
-        logger.info(f"[INFERENCE] Thread running — session: {session_id}")
+        logger.info(
+            f"[INFERENCE] Thread running — session: {session_id} "
+            f"| continuous={self._inference_continuous} | save={self._inference_save_results}"
+        )
 
         # ── Metrics state ──
-        fps_counter     = 0
+        fps_counter = 0
         fps_window_start = time.time()
-        current_fps     = 0.0
+        current_fps = 0.0
 
+        continuous_mode = bool(self._inference_continuous)
+        save_enabled = bool(self._inference_save_results)
+        run_dir: str | None = None
         recorder: InferenceRecorder | None = None
         recording_active = False
+        sequence_active = False
+        seq_num = 0
+        sequence_label = ""
+        last_annotated = None
+        preroll: deque[tuple[float, np.ndarray, np.ndarray]] = deque(maxlen=60)
         last_seen_seq = -1
+
+        def _ensure_run_dir() -> str:
+            nonlocal run_dir
+            if not run_dir:
+                now_dt = datetime.now()
+                run_dir = os.path.join(
+                    str(get_camera_inference_base_dir(create=True)),
+                    now_dt.strftime("%Y-%m-%d"),
+                    f"{session_id}_{now_dt.strftime('%H-%M-%S')}",
+                )
+                os.makedirs(run_dir, exist_ok=True)
+            return run_dir
 
         try:
             while not self._inference_stop.is_set():
@@ -1513,7 +1551,7 @@ class OakCameraService:
                             _got_eof = True
                             break
                         elif item is _VIDEO_BOUNDARY:
-                            from app.ml.camera_inference_service import reset_session_for_next_video
+                            from app.services.inference.camera_inference_service import reset_session_for_next_video
                             reset_session_for_next_video(session_id)
                             logger.info("[INFERENCE] Video boundary — session reset, cycle counter carried forward")
                             _got_boundary = True
@@ -1527,7 +1565,6 @@ class OakCameraService:
 
                     if frame is None:
                         if _got_eof:
-                            from app.ml.camera_inference_service import finish_session
                             final_stats = finish_session(session_id) or {}
                             done_result = {
                                 **final_stats,
@@ -1553,24 +1590,15 @@ class OakCameraService:
                     last_seen_seq = self._latest_bgr_seq
                     frame = self._latest_bgr
 
-                # ── Online frame normalization ────────────────────────────────
-                if not self._inference_offline:
-                    _fmt = "FFV1"
-                    if _fmt == "MJPEG":
-                        _ok, _buf = cv2.imencode(
-                            ".jpg", frame,
-                            [cv2.IMWRITE_JPEG_QUALITY, 95],
-                        )
-                        if _ok:
-                            frame = cv2.imdecode(_buf, cv2.IMREAD_COLOR)
-
-                # ── Run inference + measure latency ───────────────────────────
+                # ── Run inference on exact frame passed to ML ──────────────────
+                raw_ml_frame = frame.copy()
                 t_start = time.perf_counter()
                 infer_res = run_inference(
-                    frame.copy(),
+                    raw_ml_frame,
                     session_id,
                     video_name=self._current_video_name,
-                    model_name=getattr(self, '_current_model_name', None),
+                    model_name=getattr(self, "_current_model_name", None),
+                    cycle_mode=continuous_mode,
                 )
                 latency_ms = (time.perf_counter() - t_start) * 1000
 
@@ -1581,91 +1609,191 @@ class OakCameraService:
                 if isinstance(infer_res, tuple):
                     result, annotated_frame = infer_res
                 else:
-                    result, annotated_frame = infer_res, frame
+                    result, annotated_frame = infer_res, raw_ml_frame
 
                 if not isinstance(result, dict):
                     logger.warning("❌ [INFERENCE] run_inference result is not a dict")
                     continue
 
-                # ── FPS calculation (rolling 2-second window) ─────────────────
+                # ── FPS calculation ────────────────────────────────────────────
                 fps_counter += 1
                 now = time.time()
                 elapsed = now - fps_window_start
                 if elapsed >= 0.5:
-                    current_fps      = fps_counter / elapsed
-                    fps_counter      = 0
+                    current_fps = fps_counter / elapsed
+                    fps_counter = 0
                     fps_window_start = now
 
-                # ── GPU usage (sampled every result, cheap if nvidia-smi absent) ─
                 gpu_pct = self._gpu_usage
-
-                # ── Attach metrics to result ──────────────────────────────────
                 result["metrics"] = {
-                    "fps":        round(current_fps, 1),
-                    "gpu_pct":    round(gpu_pct, 1),
+                    "fps": round(current_fps, 1),
+                    "gpu_pct": round(gpu_pct, 1),
                     "latency_ms": round(latency_ms, 1),
                 }
 
-                logger.debug(
-                    f"[INFERENCE] status={result.get('status')} "
-                    f"record={result.get('record')} "
-                    f"fps={current_fps:.1f} gpu={gpu_pct:.0f}% "
-                    f"latency={latency_ms:.1f}ms"
-                )
+                # ── Continuous cycle transitions & per-sequence recording ──────
+                cycle_state = str(result.get("cycle_state") or "").upper()
+                cycle_reason = result.get("cycle_reason") or ""
 
-                # ── Frame progress (offline) ──────────────────────────────────
-                if self._inference_offline:
-                    result["frame_index"]   = self._offline_frame_index
-                    result["total_frames"]  = self._offline_total_frames
-                    result["video_index"]   = self._current_video_idx
-                    result["total_videos"]  = self._total_videos
-                    result["video_name"]    = self._current_video_name
+                if continuous_mode and cycle_state:
+                    if cycle_state == "ACTIVE" and not sequence_active:
+                        seq_num += 1
+                        sequence_label = f"sequence_{seq_num:03d}"
+                        sequence_active = True
+                        if save_enabled:
+                            h, w = raw_ml_frame.shape[:2]
+                            rec_fmt = self._resolve_recording_format()
+                            recorder = InferenceRecorder(
+                                session_id=session_id,
+                                width=w,
+                                height=h,
+                                fps=self._configured_fps,
+                                recording_format=rec_fmt,
+                                run_dir=_ensure_run_dir(),
+                                sequence_label=sequence_label,
+                                record_raw=True,
+                                record_processed=True,
+                            )
+                            recording_active = True
+                            now_mono = time.monotonic()
+                            recent = [(t_m, rf, af) for (t_m, rf, af) in preroll if (now_mono - t_m) <= 1.5]
+                            origin_t = recent[0][0] if recent else now_mono
+                            recorder._start_mono = origin_t
+                            for t_m, rf, af in recent:
+                                recorder.write(rf, af, pts_ms=int((t_m - origin_t) * 1000))
+                        preroll.clear()
+                    elif not sequence_active and cycle_state == "WAITING" and save_enabled:
+                        preroll.append((time.monotonic(), raw_ml_frame, annotated_frame.copy()))
+
+                    result["sequence_index"] = seq_num if sequence_active else seq_num
+                    result["sequence_name"] = sequence_label if sequence_active else None
+                else:
+                    # Offline / single-cycle fallback recording
+                    record_flag = bool(
+                        result.get("steps_done") or result.get("in_progress") or result.get("warnings")
+                    )
+                    if save_enabled and record_flag and not recording_active:
+                        seq_num = max(1, seq_num + 1)
+                        sequence_label = f"sequence_{seq_num:03d}"
+                        sequence_active = True
+                        h, w = raw_ml_frame.shape[:2]
+                        recorder = InferenceRecorder(
+                            session_id=session_id,
+                            width=w,
+                            height=h,
+                            fps=self._configured_fps,
+                            recording_format=self._resolve_recording_format(),
+                            run_dir=_ensure_run_dir(),
+                            sequence_label=sequence_label,
+                            record_raw=True,
+                            record_processed=True,
+                        )
+                        recording_active = True
+                    elif save_enabled and (not record_flag) and recording_active:
+                        if recorder:
+                            recorder.stop(final_status="NORMAL")
+                        recorder = None
+                        recording_active = False
+                        sequence_active = False
+
+                result["saving_enabled"] = save_enabled
 
                 if self._inference_offline:
+                    result["frame_index"] = self._offline_frame_index
+                    result["total_frames"] = self._offline_total_frames
+                    result["video_index"] = self._current_video_idx
+                    result["total_videos"] = self._total_videos
+                    result["video_name"] = self._current_video_name
                     result["_raw_frame"] = frame
 
-                # ── Push result to WebSocket ──────────────────────────────────
+                # Push per-frame result to WebSocket
                 if self._inference_result_queue is not None and self._inference_loop is not None:
                     asyncio.run_coroutine_threadsafe(
                         self._async_inference_push(result),
                         self._inference_loop,
                     )
 
-                # ── Feed frames to cycle recorder ────────────────────────────
-                record_flag = result.get("record", False)
-                should_record = record_flag
+                if recording_active and recorder is not None:
+                    recorder.write(raw_ml_frame, annotated_frame)
+                    last_annotated = annotated_frame
 
-                if should_record and not recording_active:
-                    h, w = frame.shape[:2]
-                    rec_fmt = self._resolve_recording_format()
-                    recorder = InferenceRecorder(
-                        session_id=f"{session_id}_{int(time.time())}",
-                        width=w,
-                        height=h,
-                        fps=self._configured_fps,
-                        recording_format=rec_fmt,
+                # Finalize finished or aborted continuous sequence cleanly
+                if continuous_mode and cycle_state in ("COMPLETED", "ABORTED") and sequence_active:
+                    verdict = complete_and_restart_cycle(session_id) or {}
+                    final_status = (
+                        "ABORTED"
+                        if cycle_state == "ABORTED"
+                        else str(verdict.get("verdict") or "NORMAL").upper()
                     )
-                    recording_active = True
-                    logger.info(f"[INFERENCE] Cycle recording started (format={rec_fmt})")
-                elif not should_record and recording_active:
-                    if recorder:
-                        recorder.stop()
-                    recorder = None
+                    saved_dir = None
+                    if save_enabled and recorder is not None:
+                        if cycle_state == "COMPLETED" and last_annotated is not None:
+                            card = render_verdict_card(last_annotated, verdict)
+                            if card is not None:
+                                recorder.append_card(card, duration_s=2.0)
+                        payload_json = {
+                            **verdict,
+                            "sequence_index": seq_num,
+                            "sequence_name": sequence_label,
+                            "cycle_state": cycle_state,
+                            "cycle_reason": cycle_reason,
+                            "final_status": final_status,
+                        }
+                        saved_dir = recorder.stop(final_status=final_status, verdict=payload_json)
+                        recorder = None
                     recording_active = False
-                    logger.info("[INFERENCE] Cycle recording stopped")
+                    sequence_active = False
+                    last_annotated = None
+                    preroll.clear()
 
-                if recording_active and recorder:
-                    recorder.write(frame, result)
+                    seq_event = {
+                        **verdict,
+                        "session_id": session_id,
+                        "kind": "camera",
+                        "model": result.get("model"),
+                        "sequence_completed": True,
+                        "sequence_index": seq_num,
+                        "sequence_name": sequence_label,
+                        "cycle_state": cycle_state,
+                        "cycle_reason": cycle_reason,
+                        "verdict": final_status,
+                        "output_dir": saved_dir,
+                        "saving_enabled": save_enabled,
+                        "metrics": result.get("metrics"),
+                        "done": False,
+                    }
+                    if self._inference_result_queue is not None and self._inference_loop is not None:
+                        asyncio.run_coroutine_threadsafe(
+                            self._async_inference_push(seq_event),
+                            self._inference_loop,
+                        )
+                    logger.info(
+                        f"[INFERENCE] {sequence_label} finalized ({final_status}) | saved={saved_dir or 'none'}"
+                    )
 
         except Exception as e:
             logger.error(f"[INFERENCE] Thread error: {e}", exc_info=True)
         finally:
-            if recorder:
-                logger.info("[INFERENCE] Stopping recorder on thread exit")
-                recorder.stop()
+            if recorder is not None:
+                logger.info(f"[INFERENCE] Finalizing active recorder ({sequence_label or 'sequence'}) on exit")
+                final_verdict = None
+                try:
+                    final_verdict = finish_session(session_id)
+                except Exception:
+                    pass
+                end_status = str((final_verdict or {}).get("verdict") or "STOPPED").upper()
+                recorder.stop(final_status=end_status, verdict=final_verdict)
+            try:
+                clear_session(session_id)
+            except Exception as cleanup_err:
+                logger.warning(f"[INFERENCE] clear_session on worker exit failed: {cleanup_err}")
+            if self._inference_thread is threading.current_thread():
+                self._inference_thread = None
+            if run_id == self._inference_run_id:
+                self._inference_cleanup_event.set()
             logger.info(f"[INFERENCE] Thread ended — session: {session_id}")
 
-    def _inference_watchdog(self, session_id: str) -> None:
+    def _inference_watchdog(self, session_id: str, run_id: int = 0) -> None:
         """Restarts the online inference worker thread if it dies unexpectedly
         (uncaught exception) without an explicit stop_inference() call.
 
@@ -1680,6 +1808,8 @@ class OakCameraService:
         restarts = 0
 
         while not self._inference_stop.wait(timeout=5.0):
+            if run_id != self._inference_run_id:
+                break
             if self._inference_offline:
                 continue
 
@@ -1700,9 +1830,10 @@ class OakCameraService:
                 f"restarting (attempt {restarts}/{max_restarts}) for session: {session_id}"
             )
 
+            self._inference_cleanup_event.clear()
             new_thread = threading.Thread(
                 target=self._inference_worker,
-                args=(session_id,),
+                args=(session_id, run_id),
                 name="oak-inference",
                 daemon=True,
             )
@@ -1908,168 +2039,164 @@ class OakCameraService:
         video_path: str | None = None,
         folder_path: str | None = None,
         model_name: str | None = None,
+        save_results: bool | None = None,
+        continuous: bool = True,
     ) -> dict:
-        if self._inference_thread and self._inference_thread.is_alive():
-            logger.warning("[INFERENCE] Already running")
-            return {"status": "already_running"}
+        with self._inference_lifecycle_lock:
+            if self._inference_thread and self._inference_thread.is_alive() and not self._inference_stop.is_set():
+                if self._inference_result_queue is None:
+                    self._inference_loop = loop
+                    self._inference_result_queue = asyncio.Queue(maxsize=4)
+                logger.warning("[INFERENCE] Already running")
+                return {"status": "already_running"}
 
-        logger.info(f"[INFERENCE] Mode: {'OFFLINE' if offline else 'ONLINE'} — session: {session_id} — model: {model_name}")
+        if (self._inference_thread and self._inference_thread.is_alive()) or not self._inference_cleanup_event.is_set():
+            logger.info("[INFERENCE] Waiting for previous stopping session to release GPU...")
+            if not self._inference_cleanup_event.wait(timeout=75.0):
+                msg = "Previous camera inference is still finishing cleanup on GPU — please try again in a moment"
+                logger.warning(f"[INFERENCE] {msg}")
+                return {"status": "error", "message": msg}
+            old_t = self._inference_thread
+            if old_t and old_t.is_alive():
+                old_t.join(timeout=5.0)
+                if old_t.is_alive():
+                    msg = "Previous inference thread did not exit in time — please try again"
+                    logger.warning(f"[INFERENCE] {msg}")
+                    return {"status": "error", "message": msg}
 
-        # Set up queue and loop FIRST so the WebSocket can connect even if validation fails.
-        # Validation errors are pushed as a result so the WS receives them before closing.
-        self._inference_session_id = session_id
-        self._inference_loop = loop
-        self._inference_offline = offline
-        self._current_model_name = model_name
-        self._inference_result_queue = asyncio.Queue(maxsize=4)
+        with self._inference_lifecycle_lock:
+            if self._inference_thread and self._inference_thread.is_alive():
+                if not self._inference_stop.is_set():
+                    if self._inference_result_queue is None:
+                        self._inference_loop = loop
+                        self._inference_result_queue = asyncio.Queue(maxsize=4)
+                    return {"status": "already_running"}
+                return {"status": "error", "message": "Previous inference is still stopping — please try again"}
 
-        def _push_error(msg: str) -> None:
-            asyncio.run_coroutine_threadsafe(
-                self._async_inference_push({"status": "ERROR", "error": msg, "done": True}),
-                loop,
+            logger.info(f"[INFERENCE] Mode: {'OFFLINE' if offline else 'ONLINE'} — session: {session_id} — model: {model_name}")
+
+            # Set up queue and loop FIRST so the WebSocket can connect even if validation fails.
+            # Validation errors are pushed as a result so the WS receives them before closing.
+            from app.core.app_paths import get_bool_setting
+            self._inference_run_id += 1
+            run_id = self._inference_run_id
+            self._inference_session_id = session_id
+            self._inference_loop = loop
+            self._inference_offline = offline
+            self._current_model_name = model_name
+            self._inference_save_results = (
+                get_bool_setting("save_camera_inference", True)
+                if save_results is None
+                else bool(save_results)
             )
+            self._inference_continuous = bool(continuous) and (not offline)
+            self._inference_result_queue = asyncio.Queue(maxsize=4)
 
-        if offline:
-            if folder_path:
-                video_paths = self._collect_folder_videos(folder_path)
-                if not video_paths:
-                    msg = f"No video files found in folder: {folder_path}"
+            def _push_error(msg: str) -> None:
+                asyncio.run_coroutine_threadsafe(
+                    self._async_inference_push({"status": "ERROR", "error": msg, "done": True}),
+                    loop,
+                )
+
+            if offline:
+                if folder_path:
+                    video_paths = self._collect_folder_videos(folder_path)
+                    if not video_paths:
+                        msg = f"No video files found in folder: {folder_path}"
+                        logger.error(f"[INFERENCE] {msg}")
+                        _push_error(msg)
+                        return {"status": "error", "message": msg}
+                    logger.info(f"[INFERENCE] Folder mode — {len(video_paths)} video(s): {folder_path}")
+                elif video_path:
+                    if not os.path.isfile(video_path):
+                        msg = f"Video file not found: {video_path}"
+                        logger.error(f"[INFERENCE] {msg}")
+                        _push_error(msg)
+                        return {"status": "error", "message": msg}
+                    video_paths = [video_path]
+                    logger.info(f"[INFERENCE] Single video mode: {video_path}")
+                else:
+                    msg = "video_path or folder_path is required for offline mode"
                     logger.error(f"[INFERENCE] {msg}")
                     _push_error(msg)
                     return {"status": "error", "message": msg}
-                logger.info(f"[INFERENCE] Folder mode — {len(video_paths)} video(s): {folder_path}")
-            elif video_path:
-                if not os.path.isfile(video_path):
-                    msg = f"Video file not found: {video_path}"
+
+                if not self._start_offline_thread(video_paths):
+                    msg = "Could not open video(s)"
                     logger.error(f"[INFERENCE] {msg}")
                     _push_error(msg)
                     return {"status": "error", "message": msg}
-                video_paths = [video_path]
-                logger.info(f"[INFERENCE] Single video mode: {video_path}")
             else:
-                msg = "video_path or folder_path is required for offline mode"
-                logger.error(f"[INFERENCE] {msg}")
-                _push_error(msg)
-                return {"status": "error", "message": msg}
+                # Online mode: feed _latest_bgr from camera capture threads (unchanged)
+                if not self._is_running:
+                    msg = "Pipeline not started"
+                    _push_error(msg)
+                    return {"status": "error", "message": msg}
+                if not (self._hires_thread and self._hires_thread.is_alive()):
+                    logger.info("[INFERENCE] Capture threads not running — starting now")
+                    self._start_capture_threads()
 
-            if not self._start_offline_thread(video_paths):
-                msg = "Could not open video(s)"
-                logger.error(f"[INFERENCE] {msg}")
-                _push_error(msg)
-                return {"status": "error", "message": msg}
-        else:
-            # Online mode: feed _latest_bgr from camera capture threads (unchanged)
-            if not self._is_running:
-                msg = "Pipeline not started"
-                _push_error(msg)
-                return {"status": "error", "message": msg}
-            if not (self._hires_thread and self._hires_thread.is_alive()):
-                logger.info("[INFERENCE] Capture threads not running — starting now")
-                self._start_capture_threads()
-
-        self._inference_stop.clear()
-        self._inference_thread = threading.Thread(
-            target=self._inference_worker,
-            args=(session_id,),
-            name="oak-inference",
-            daemon=True,
-        )
-        self._start_gpu_sampler()
-        self._inference_thread.start()
-
-        if not offline:
-            self._inference_watchdog_thread = threading.Thread(
-                target=self._inference_watchdog,
-                args=(session_id,),
-                name="oak-inference-watchdog",
+            self._inference_stop.clear()
+            self._inference_cleanup_event.clear()
+            self._inference_thread = threading.Thread(
+                target=self._inference_worker,
+                args=(session_id, run_id),
+                name="oak-inference",
                 daemon=True,
             )
-            self._inference_watchdog_thread.start()
+            self._start_gpu_sampler()
+            self._inference_thread.start()
 
-        logger.info(f"[INFERENCE] Started — session: {session_id} | offline: {offline}")
-        return {
-            "status": "started",
-            "mode": "offline" if offline else "online",
-            "total_videos": self._total_videos if offline else 1,
-        }
+            if not offline:
+                self._inference_watchdog_thread = threading.Thread(
+                    target=self._inference_watchdog,
+                    args=(session_id, run_id),
+                    name="oak-inference-watchdog",
+                    daemon=True,
+                )
+                self._inference_watchdog_thread.start()
+
+            logger.info(f"[INFERENCE] Started — session: {session_id} | offline: {offline}")
+            return {
+                "status": "started",
+                "mode": "offline" if offline else "online",
+                "total_videos": self._total_videos if offline else 1,
+            }
 
     def stop_inference(self) -> dict:
-        from app.ml.camera_inference_service import clear_session
+        from app.services.inference.camera_inference_service import clear_session
 
         logger.info("[INFERENCE] Stopping...")
         self._inference_stop.set()
-        
+
         # Stop offline feed thread immediately so it stops queueing frames
         if self._offline_thread and self._offline_thread.is_alive():
             self._stop_offline_thread()
 
-        # BUGFIX: this used to join(timeout=2.0), log a warning if the thread
-        # was still alive, and then fall through anyway to unconditionally
-        # call clear_session() -> app_state.exit_inference("camera") and null
-        # out self._inference_thread. That releases the cross-kind GPU claim
-        # (and defeats start_inference()'s "already_running" guard) while the
-        # worker thread can still be mid-call inside analyzer.process_frame()
-        # on the GPU. The very next /video/start can then pass
-        # try_enter_inference("video") and load a second sequence model onto
-        # the same GPU while the camera thread is still using it -- two
-        # threads hitting the same CUDA context concurrently, which is
-        # exactly the kind of thing that can wedge the whole process badly
-        # enough to look like "backend OFFLINE". This is the backend half of
-        # the race useInferenceLoop.ts's "GPU-contention fix" comment was
-        # working around from the frontend side.
-        #
-        # Fix: only release the claim / clear the session once the thread is
-        # actually confirmed dead. If it's still alive after the timeout, we
-        # leave self._inference_thread pointing at it (so start_inference()'s
-        # existing "already_running" guard keeps correctly refusing a new
-        # start) and hand off to a background watcher that does an unbounded
-        # join and releases the claim only when the thread genuinely exits.
-        thread_confirmed_dead = True
-        if self._inference_thread and self._inference_thread.is_alive():
-            self._inference_thread.join(timeout=2.0)
-            if self._inference_thread.is_alive():
-                thread_confirmed_dead = False
-                stuck_thread = self._inference_thread
-                stuck_session_id = self._inference_session_id
+        with self._inference_lifecycle_lock:
+            prev_session_id = self._inference_session_id
+            # Invalidate result queue immediately so WebSocket closes without hanging
+            self._inference_watchdog_thread = None
+            self._inference_result_queue = None
+            self._inference_session_id = None
+            self._inference_offline = False
+
+            # Wait briefly for the worker thread (including its finally clear_session) to finish cleanly.
+            # If it takes longer (e.g. heavy stop_cycle cleanup), return now while the worker thread
+            # itself finishes clear_session() and sets _inference_cleanup_event before any new start runs.
+            if self._inference_thread and self._inference_thread.is_alive():
+                self._inference_cleanup_event.wait(timeout=2.0)
+
+            if self._inference_cleanup_event.is_set():
+                if self._inference_thread and not self._inference_thread.is_alive():
+                    self._inference_thread = None
+                if prev_session_id:
+                    clear_session(prev_session_id)
+            else:
                 logger.warning(
-                    "[INFERENCE] Worker thread did not stop within 2s -- it is "
-                    "still using the GPU. NOT releasing the camera's GPU claim "
-                    "yet; a background watcher will release it once the thread "
-                    "actually exits."
+                    "[INFERENCE] Worker thread still stopping on GPU -- cleanup will complete on "
+                    "worker exit before the next inference starts."
                 )
-
-                def _wait_and_release(thread=stuck_thread, session_id=stuck_session_id):
-                    thread.join()  # unbounded -- the native call WILL return eventually
-                    logger.info(
-                        f"[INFERENCE] Delayed-stopped worker thread for session "
-                        f"{session_id} has now actually exited -- releasing GPU claim."
-                    )
-                    try:
-                        if session_id:
-                            clear_session(session_id)
-                    except Exception as e:
-                        logger.error(f"[INFERENCE] clear_session during delayed release failed: {e}")
-
-                threading.Thread(
-                    target=_wait_and_release,
-                    name="oak-inference-delayed-release",
-                    daemon=True,
-                ).start()
-
-        # ── Clean up inference session (only if the thread is actually gone) ──
-        if thread_confirmed_dead and self._inference_session_id:
-            logger.info(f"[INFERENCE] Clearing session: {self._inference_session_id}")
-            clear_session(self._inference_session_id)
-
-        # Only forget the thread reference once it's confirmed dead -- otherwise
-        # start_inference()'s already_running guard must keep seeing it so a
-        # second worker can't start on top of the still-running one.
-        if thread_confirmed_dead:
-            self._inference_thread = None
-        self._inference_watchdog_thread = None
-        self._inference_result_queue = None
-        self._inference_session_id = None
-        self._inference_offline = False
 
         streaming_active = bool(self._is_streaming or self._stream_subscribers or (self._stream_queue is not None))
         recording_active = self._active_recording is not None

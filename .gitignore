@@ -1,24 +1,105 @@
+# =========================================================
+# Python & Virtual Environments
+# =========================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+.venv/
+venv/
+env/
+venv_linux/
+test_env/
+.venv-*/
+
+# =========================================================
+# Environment Files
+# =========================================================
+.env
+.env.local
+.env.development
+.env.test
+.env.production
+
+# =========================================================
+# Node / Next / Electron / Build Outputs
+# =========================================================
 node_modules/
+.next/
+.vite/
+coverage/
+.eslintcache
+.prettiercache
+*.tsbuildinfo
 dist/
 dist*/
 build/
-.venv/
-venv/
-__pycache__/
-*.pyc
+release/
+dist-electron/
+dist_app/
+sequence_frontend/out/
+sequence_frontend/backend/
+sequence_frontend/release-backend/
+sequence_backend/*.spec
+
+# =========================================================
+# Storage, Outputs, Recordings & Logs
+# =========================================================
+sequence_backend/storage/*
+!sequence_backend/storage/.gitkeep
 output/
+manual_inference_output/
+debug_frames/
+recordings/
+recordings_ffv1/
+FailedFrames/
 logs/
 *.log
 *.mp4
-*.whl
-manual_inference_output/
-sequence_frontend/release-backend/
-test_env/
-.env
-.env.local
+tmp/
+temp/
+**/templates/
 
+# =========================================================
+# Databases & Runtime Artifacts
+# =========================================================
 *.db
 *.db-shm
 *.db-wal
-**/templates/
+*.sqlite
+*.sqlite3
+sequence_detection.db*
+vision_ai.db*
+*.pid
+*.reload
 
+# =========================================================
+# ML Weights, Wheels, Binaries & Archives
+# =========================================================
+*.whl
+*.pt
+!sequence_backend/app/ml/model/best.pt
+*.pth
+*.onnx
+*.h5
+*.zip
+*.rar
+*.7z
+*.tar
+*.gz
+*.exe
+*.dll
+*.so
+*.dylib
+*.bin
+
+# =========================================================
+# Testing, IDE & OS
+# =========================================================
+.coverage
+htmlcov/
+.pytest_cache/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

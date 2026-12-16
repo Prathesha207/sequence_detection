@@ -18,12 +18,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const displayFps = fps > 0 ? fps : (stats.fps || 0);
   const mlSeq = Array.isArray(stats.sequence) ? stats.sequence : [];
   const steps = stats.steps || [];
-  const statusBar = stats.status_bar;
-  const totalSteps = statusBar?.steps_total ?? stats.steps_total ?? steps.length;
-  const doneCount = statusBar?.steps_done ?? stats.steps_done ?? (Array.isArray(stats.order_done) ? stats.order_done.length : 0);
+  const totalSteps = stats.steps_total ?? steps.length;
+  const doneCount = stats.steps_done ?? (Array.isArray(stats.order_done) ? stats.order_done.length : 0);
   const progressPercent = totalSteps > 0 ? Math.min(100, Math.round((doneCount / totalSteps) * 100)) : 0;
 
-  const mlStatus = String(stats.verdict || statusBar?.status || stats.state || stats.status || '');
+  const mlStatus = String(stats.verdict || stats.ml_status || stats.status || '');
   const isAnomaly = mlStatus === 'OUT OF ORDER' || mlStatus === 'ANOMALY' || stats.verdict === 'ANOMALY';
   const isWarning = mlStatus === 'UNCERTAIN' || mlStatus === 'STEP IN PROGRESS';
   const activeSeqItem = mlSeq.find(
@@ -33,10 +32,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const activeStepObj = steps.find(
     (s) => s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning' || s.status === 'doing' || s.status === 'confirming'
   );
-  const doing = activeSeqItem ? Number(activeSeqItem.step) : activeStepObj ? Number(activeStepObj.step ?? activeStepObj.id) : null;
-  const doingLabel = activeSeqItem?.label || activeStepObj?.label || (mlStatus && mlStatus !== 'IDLE' ? mlStatus : '—');
+  const inProgStep = Array.isArray(stats.in_progress) && stats.in_progress.length > 0 ? Number(stats.in_progress[0]) : null;
+  const doing = activeSeqItem ? Number(activeSeqItem.step) : activeStepObj ? Number(activeStepObj.step ?? activeStepObj.id) : inProgStep;
+  const doingLabel = activeSeqItem?.label || activeStepObj?.label || (mlStatus && mlStatus !== 'idle' && mlStatus !== 'IDLE' ? mlStatus : '—');
   const frameCount = typeof stats.frame === 'number' ? stats.frame : 0;
-  const latencyMs = Math.round(Number(stats.frame_ms ?? 0));
+  const latencyMs = Math.round(Number(stats.latency_ms?.total ?? 0));
 
   return (
     <div className="absolute bottom-3 left-1/2 transform -translate-x-1/2 z-30 pointer-events-auto animate-in fade-in slide-in-from-bottom-2 duration-300 max-w-[calc(100%-24px)] w-auto">

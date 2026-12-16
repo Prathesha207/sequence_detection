@@ -1,0 +1,19 @@
+[
+  {
+    "type": "yolo",
+    "name": "box_e2e_detector (detect)",
+    "path": "weights/detectors/box_e2e_detector.pt",
+    "conf": 0.25,
+    "imgsz": 0,
+    "enabled": true,
+    "task": "detect",
+    "classes": [
+      "closed_box",
+      "mouse",
+      "open_box",
+      "instruction_card",
+      "pen_marker"
+    ],
+    "use_for": "trained with this model"
+  }
+]

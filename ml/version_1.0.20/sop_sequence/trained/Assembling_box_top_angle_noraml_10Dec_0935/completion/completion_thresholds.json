@@ -1,0 +1,73 @@
+{
+ "1": {
+  "label": "take the closed box and open it",
+  "classes": [
+   "open box",
+   "closed box"
+  ],
+  "window": "next_step",
+  "tau": 0.2469,
+  "finished_max": 0.1203,
+  "not_finished_min": 0.3382,
+  "size": 448,
+  "top": 0.02
+ },
+ "2": {
+  "label": "put the mouse into the open box",
+  "classes": [
+   "open box"
+  ],
+  "window": "next_step",
+  "tau": 0.5056,
+  "finished_max": 0.2101,
+  "not_finished_min": null,
+  "size": 448,
+  "top": 0.02
+ },
+ "3": {
+  "label": "put the instruction card into the open box",
+  "classes": [
+   "open box"
+  ],
+  "window": "next_step",
+  "tau": 0.4115,
+  "finished_max": 0.3245,
+  "not_finished_min": 0.3998,
+  "size": 448,
+  "top": 0.02
+ },
+ "4": {
+  "label": "put the pen marker into the open box",
+  "classes": [
+   "open box"
+  ],
+  "window": "next_step",
+  "tau": 0.3587,
+  "finished_max": 0.2511,
+  "not_finished_min": 0.4096,
+  "size": 448,
+  "top": 0.02
+ },
+ "5": {
+  "label": "then close the box",
+  "classes": [
+   "closed box",
+   "open box"
+  ],
+  "window": "end",
+  "tau": 0.3,
+  "finished_max": 0.1272,
+  "not_finished_min": null,
+  "size": 448,
+  "top": 0.02,
+  "shape": {
+   "kind": "rect",
+   "tau": 0.0784,
+   "finished_median": 0.0522,
+   "finished_p90": 0.0526,
+   "not_finished_median": null,
+   "refs": [],
+   "n": 22
+  }
+ }
+}

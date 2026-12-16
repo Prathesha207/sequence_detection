@@ -3,7 +3,6 @@ import {
   Clock,
   RotateCcw,
   Square,
-  AlertTriangle,
   Plus,
   Hourglass,
   Cpu,
@@ -12,11 +11,26 @@ import {
 } from 'lucide-react';
 import type { TrainingJobState, TrainingStageInfo } from '../../types/trainingTypes';
 import { TrainingCompletedView } from './TrainingCompletedView';
+import { formatMlSeconds } from './TrainingStagesChecklist';
+
+export const formatTrainingError = (raw?: string | null): string => {
+  let msg = String(raw || '').trim();
+  if (!msg) return 'Training failed. Check Live Terminal for details.';
+  // Drop wrapper prefixes like `Something went wrong during "...": ` and Python exception names
+  msg = msg.replace(/^Something went wrong during "[^"]+":\s*/i, '');
+  msg = msg.replace(/^(?:RuntimeError|ValueError|OSError|FileNotFoundError|Exception):\s*/i, '');
+  // Drop hardcoded ML example hint e.g. `(e.g. "black battery cover")`
+  msg = msg.replace(/\s*\(e\.g\.\s*"[^"]*"\)/gi, '');
+  // Keep first sentence / line concise for toast & single-line display
+  msg = msg.split(/\r?\n/)[0].trim();
+  return msg.length > 180 ? `${msg.slice(0, 177).trimEnd()}...` : msg;
+};
 
 interface TrainingTelemetryViewProps {
   job: TrainingJobState;
   fallbackModelName: string;
   isRunning: boolean;
+  isStopping?: boolean;
   onStop: () => void;
   onReset: () => void;
   onNewTraining?: () => void;
@@ -46,6 +60,7 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
   job,
   fallbackModelName,
   isRunning,
+  isStopping = false,
   onStop,
   onReset,
   onNewTraining,
@@ -63,11 +78,13 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
   }
 
   const stages: TrainingStageInfo[] = job.stages && job.stages.length > 0 ? job.stages : [];
-  const totalStages = stages.length || job.total_epochs || 9;
+  const totalStages = stages.length || job.total_epochs || 0;
   const activeStageObj = stages.find((s) => s.status === 'active') || stages.find((s) => s.status === 'failed');
   const displayStageNum = activeStageObj
     ? activeStageObj.id + 1
-    : Math.min(totalStages, (job.current_epoch || 0) + 1);
+    : totalStages > 0
+      ? Math.min(totalStages, (job.current_epoch || 0) + 1)
+      : (job.current_epoch || 0) + 1;
 
   const pct = Math.max(0, Math.min(100, Number(job.progress_percent) || 0));
   const ringSize = 200;
@@ -82,7 +99,8 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
   const displayModelName = job.model_name || fallbackModelName || 'SOP Model';
   const isFailed = job.status === 'failed';
   const stageTitle = job.stage_name || activeStageObj?.title || 'Preparing Training';
-  const stageDetail = job.stage_detail || activeStageObj?.description || 'Initializing ML training pipeline...';
+  const rawDetail = job.stage_detail || activeStageObj?.description || 'Initializing ML training pipeline...';
+  const stageDetail = isFailed ? formatTrainingError(job.error || rawDetail) : rawDetail;
 
   return (
     <div className="relative w-full flex-1 h-full min-h-[380px] lg:min-h-0 flex flex-col rounded-2xl bg-[var(--bg-card)] border border-[var(--border-color)] shadow-sm overflow-hidden select-none">
@@ -109,11 +127,12 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
           {isRunning && (
             <button
               type="button"
+              disabled={isStopping}
               onClick={onStop}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--status-bad,#EF4444)] hover:opacity-90 text-white text-xs font-bold cursor-pointer transition-opacity"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--status-bad,#EF4444)] hover:opacity-90 text-white text-xs font-bold cursor-pointer transition-opacity disabled:opacity-60"
             >
               <Square className="w-3 h-3 fill-current" />
-              <span>Stop Training</span>
+              <span>{isStopping ? 'Stopping...' : 'Stop Training'}</span>
             </button>
           )}
           {!isRunning && onNewTraining && (
@@ -141,18 +160,6 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
 
       {/* Centered Body */}
       <div className="flex-1 min-h-0 p-5 sm:p-8 overflow-y-auto custom-scrollbar flex flex-col items-center justify-center">
-        {isFailed && (
-          <div className="w-full max-w-lg mb-5 p-3.5 rounded-2xl bg-[var(--status-bad-bg)] border border-[var(--status-bad-border)] flex items-start gap-3 text-xs text-[var(--status-bad-text)]">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-            <div className="min-w-0 flex-1">
-              <p className="font-bold">Training Failed</p>
-              <p className="mt-0.5 font-medium break-words">
-                {job.error || 'Training pipeline encountered an error. Check the Live Terminal.'}
-              </p>
-            </div>
-          </div>
-        )}
-
         <div className="w-full max-w-md flex flex-col items-center text-center gap-5">
           {/* Top Icon & Headline */}
           <div className="flex flex-col items-center gap-1.5">
@@ -348,8 +355,8 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
             </div>
           </div>
 
-          {/* Elapsed | ETA Footer */}
-          <div className="flex items-center justify-center gap-5 sm:gap-7 text-xs pt-1">
+          {/* Elapsed | ETA | Stage ETA | ML Estimate Footer */}
+          <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs pt-1">
             <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
               <Clock className="w-3.5 h-3.5 text-[var(--accent-main)]" />
               <span className="font-medium text-[var(--text-muted)]">Elapsed</span>
@@ -367,7 +374,43 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
                 {formatEtaDisplay(job.eta_seconds)}
               </span>
             </div>
+
+            {job.stage_eta_seconds != null && job.stage_eta_seconds > 0 && (
+              <>
+                <span className="h-3.5 w-px bg-[var(--border-color)]" />
+                <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                  <span className="font-medium text-[var(--text-muted)]">Stage ETA</span>
+                  <span className="font-extrabold font-mono text-[var(--text-primary)] tabular-nums">
+                    ~{formatMlSeconds(job.stage_eta_seconds)}
+                  </span>
+                </div>
+              </>
+            )}
+
+            {job.estimated_total_seconds != null && job.estimated_total_seconds > 0 && (
+              <>
+                <span className="h-3.5 w-px bg-[var(--border-color)]" />
+                <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                  <span className="font-medium text-[var(--text-muted)]">ML Est.</span>
+                  <span className="font-extrabold font-mono text-[var(--text-primary)] tabular-nums">
+                    ~{formatMlSeconds(job.estimated_total_seconds)}
+                  </span>
+                </div>
+              </>
+            )}
           </div>
+
+          {(job.estimated_detector_seconds || job.estimated_sequence_seconds) ? (
+            <p className="text-[11px] font-mono text-[var(--text-muted)] -mt-2">
+              {job.estimated_detector_seconds
+                ? `Detector ~${formatMlSeconds(job.estimated_detector_seconds)}`
+                : ''}
+              {job.estimated_detector_seconds && job.estimated_sequence_seconds ? ' · ' : ''}
+              {job.estimated_sequence_seconds
+                ? `Sequence ~${formatMlSeconds(job.estimated_sequence_seconds)}`
+                : ''}
+            </p>
+          ) : null}
         </div>
       </div>
     </div>

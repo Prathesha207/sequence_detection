@@ -1,19 +1,19 @@
 """
-training_router.py - Endpoints for managing and monitoring the SOP model training pipeline.
+training_router.py - Endpoints for managing and monitoring the sop_sequence 1.0.15 training pipeline.
 """
 
 import os
 import re
 import string
+import tempfile
 import uuid
 import shutil
-import json
-import tempfile
 from pathlib import Path
-from typing import Dict, Any, List, Optional
-from fastapi import APIRouter, HTTPException, Query, Body, UploadFile, File
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
 from app.core.app_paths import APP_DIR
-from app.services.training_service import training_service
+from app.services.training.training_service import training_service
 
 router = APIRouter(prefix="/training", tags=["Training Pipeline"])
 
@@ -32,7 +32,7 @@ def _get_uploads_dir() -> Path:
 
 @router.post("/upload-video")
 async def upload_training_video(file: UploadFile = File(...)):
-    """Save an uploaded training video to disk and return its path for train.py."""
+    """Save an uploaded training video to disk and return its path for training."""
     try:
         orig_name = Path(file.filename or f"training_{uuid.uuid4().hex[:8]}.mp4").name
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", orig_name) or "training.mp4"
@@ -58,22 +58,9 @@ async def upload_training_video(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"Failed to save training video: {e}")
 
 
-@router.get("/detectors")
-def list_training_detectors():
-    """List available YOLO detectors packaged inside the installed sop_sequence wheel."""
-    try:
-        import sop_sequence
-        models_file = Path(sop_sequence.data_folder) / "models.json"
-        if not models_file.is_file():
-            return []
-        return json.loads(models_file.read_text(encoding="utf-8"))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @router.get("/setup-status")
 def get_detection_setup_status(refresh: bool = Query(False)):
-    """Check whether sop_sequence 1.0.9 object detection environments & weights are ready."""
+    """Check whether sop_sequence 1.0.15 object detection environment is ready."""
     try:
         return training_service.check_detection_setup(refresh=refresh)
     except Exception as e:
@@ -82,29 +69,31 @@ def get_detection_setup_status(refresh: bool = Query(False)):
 
 @router.get("/config")
 def get_training_config():
-    """Return wheel detector options, DB-saved output folder, workspace path, and wheel config."""
+    """Return saved output folder, workspace path, wheel config, and detection setup status."""
     try:
-        saved_out = training_service.get_saved_output_root()
-        workspace_dir = str(training_service.get_effective_workspace(saved_out))
-        return {
-            "ok": True,
-            "saved_output_dir": saved_out,
-            "workspace_dir": workspace_dir,
-            "default_output_dir": training_service.get_default_output_dir(),
-            "detectors": list_training_detectors(),
-            "wheel_config": training_service.get_wheel_config(),
-            "detection_setup": training_service.check_detection_setup(),
-        }
+        return training_service.get_config()
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/output-folder")
 def save_training_output_folder(payload: Dict[str, Any] = Body(...)):
-    """Save output folder in SQLite DB and configure sequence_train as unified training + inference home."""
+    """Save output folder & inference save preferences in SQLite DB."""
     try:
-        raw_out = (payload.get("output_dir") or "").strip()
-        res = training_service.set_saved_output_root(raw_out)
+        raw_out = (payload.get("output_dir") or "").strip() if "output_dir" in payload else None
+        save_cam = payload.get("save_camera_inference") if "save_camera_inference" in payload else None
+        save_off = payload.get("save_offline_inference") if "save_offline_inference" in payload else None
+        if raw_out is not None:
+            res = training_service.set_saved_output_root(
+                raw_out,
+                save_camera_inference=save_cam,
+                save_offline_inference=save_off,
+            )
+        else:
+            res = training_service.set_save_preferences(
+                save_camera_inference=save_cam,
+                save_offline_inference=save_off,
+            )
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error", "Invalid output folder"))
         return res
@@ -126,7 +115,7 @@ def get_training_status(job_id: Optional[str] = Query(None)):
 
 @router.post("/start")
 def start_training_job(payload: Dict[str, Any] = Body(...)):
-    """Launch the real sop_sequence wheel training pipeline in a subprocess."""
+    """Launch the sop_sequence 1.0.15 training pipeline with optional ROI."""
     try:
         res = training_service.start_training(payload)
         if "error" in res:
@@ -141,7 +130,7 @@ def start_training_job(payload: Dict[str, Any] = Body(...)):
 
 @router.post("/stop")
 def stop_training_job(payload: Dict[str, Any] = Body(...)):
-    """Stop an active training job and terminate its subprocess."""
+    """Stop an active training job."""
     try:
         job_id = payload.get("job_id", "")
         res = training_service.stop_training(job_id)
@@ -161,7 +150,7 @@ def get_training_history():
 
 @router.post("/deploy")
 def deploy_trained_model(payload: Dict[str, Any] = Body(...)):
-    """Deploy a trained model package from training_packages into active inference."""
+    """Deploy a trained model package into active inference."""
     try:
         job_id = payload.get("job_id", "")
         res = training_service.deploy_model(job_id)

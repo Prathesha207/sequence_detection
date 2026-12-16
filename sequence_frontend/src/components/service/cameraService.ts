@@ -79,8 +79,16 @@ export const cameraService = {
     return res.data;
   },
 
-  async startLiveInference(sessionId: string = "live", modelName?: string) {
-    const res = await api.post(`/oak/inference/start/${sessionId}`, { model_name: modelName || undefined });
+  async startLiveInference(
+    sessionId: string = "live",
+    modelName?: string,
+    opts?: { save_results?: boolean; continuous?: boolean }
+  ) {
+    const res = await api.post(`/oak/inference/start/${sessionId}`, {
+      model_name: modelName || undefined,
+      save_results: opts?.save_results,
+      continuous: opts?.continuous ?? true,
+    });
     return res.data;
   },
 

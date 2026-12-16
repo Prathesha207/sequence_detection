@@ -138,7 +138,7 @@ def _preload_model_background():
             logger.warning(f"[STARTUP] Model preload deferred or encountered issue: {e}")
 
         try:
-            from app.services.training_service import training_service
+            from app.services.training.training_service import training_service
             det_setup = training_service.check_detection_setup(refresh=True)
             if det_setup.get("ok"):
                 logger.info(f"[STARTUP] Detection setup ready: {det_setup.get('message')}")

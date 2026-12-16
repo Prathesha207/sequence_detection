@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str = f"sqlite:///{_DEFAULT_DB_PATH.as_posix()}"
     APP_NAME: str = "Sequence Detection Command Center"
     DEBUG: bool = True
+    HF_TOKEN: str = ""
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
@@ -41,3 +42,13 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+if settings.HF_TOKEN and settings.HF_TOKEN.strip():
+    os.environ.setdefault("HF_TOKEN", settings.HF_TOKEN.strip())
+# Prevent ml/sop_sequence/detection_code/sam3_test_gui.py from forcing HF_HUB_OFFLINE=1 on first download
+os.environ.setdefault("HF_HUB_OFFLINE", "0")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+# Ensure sop_sequence inference & training always share app/ml/config/config.json (e.g. sam2_weights)
+ML_CONFIG_PATH = Path(__file__).resolve().parent / "ml" / "config" / "config.json"
+if ML_CONFIG_PATH.is_file():
+    os.environ["SOP_SEQUENCE_CONFIG"] = str(ML_CONFIG_PATH)

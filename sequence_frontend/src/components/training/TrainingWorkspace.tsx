@@ -7,7 +7,7 @@ import { CameraStandbyCard } from '../canvas/CameraStandbyCard';
 import { CameraLeftToolbar } from '../canvas/CameraLeftToolbar';
 import { TrainingVideoCard } from './TrainingVideoCard';
 import { TrainingDetailsCard } from './TrainingDetailsCard';
-import { TrainingTelemetryView } from './TrainingTelemetryView';
+import { TrainingTelemetryView, formatTrainingError } from './TrainingTelemetryView';
 import { getApiBaseUrl } from '../../lib/api';
 
 interface TrainingWorkspaceProps {
@@ -61,19 +61,20 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
 }) => {
   const {
     job,
+    detectionSetup,
     hyperparams,
     setHyperparams,
+    setRoi,
     startTraining,
     stopTraining,
     isStarting,
+    isStopping,
     fetchStatus,
     fetchHistory,
     fetchTrainingConfig,
     saveOutputFolder,
-    availableDetectors,
     defaultOutputDir,
     savedOutputDir,
-    workspaceDir,
     deployModel,
     resetJob,
     selectedDatasetVideo,
@@ -86,6 +87,7 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [streamCacheBuster, setStreamCacheBuster] = useState<number>(Date.now());
   const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastToastedFailKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (isStreaming) {
@@ -106,18 +108,33 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
   }, [fetchStatus, fetchHistory, fetchTrainingConfig]);
 
   useEffect(() => {
+    if (job.status === 'failed') {
+      const failKey = `${job.job_id || ''}:${job.error || job.stage_detail || ''}`;
+      if (lastToastedFailKeyRef.current !== failKey) {
+        lastToastedFailKeyRef.current = failKey;
+        onShowToast?.('error', formatTrainingError(job.error || job.stage_detail));
+      }
+    } else if (job.status === 'preparing' || job.status === 'training' || job.status === 'idle') {
+      lastToastedFailKeyRef.current = null;
+    }
+  }, [job.status, job.job_id, job.error, job.stage_detail, onShowToast]);
+
+  useEffect(() => {
     if (job.status === 'completed' || job.status === 'failed' || job.status === 'stopped') {
       fetchHistory();
+      if (job.status === 'completed') {
+        fetchTrainingConfig();
+      }
       return;
     }
-    if (job.status !== 'training' && job.status !== 'preparing' && job.status !== 'evaluating') {
+    if (isStopping || (job.status !== 'training' && job.status !== 'preparing' && job.status !== 'evaluating')) {
       return;
     }
     const interval = setInterval(() => {
       fetchStatus();
     }, 1000);
     return () => clearInterval(interval);
-  }, [job.status, fetchStatus, fetchHistory]);
+  }, [job.status, isStopping, fetchStatus, fetchHistory, fetchTrainingConfig]);
 
   const handleVideoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -189,11 +206,17 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
         job={job}
         fallbackModelName={hyperparams.model_name}
         isRunning={isRunning}
-        onStop={stopTraining}
+        isStopping={isStopping}
+        onStop={async () => {
+          const stopped = await stopTraining();
+          if (stopped) {
+            onShowToast?.('info', 'Training stopped.');
+          }
+        }}
         onReset={() => resetJob()}
         onNewTraining={() => {
           setSelectedDatasetVideo(null, null);
-          setHyperparams({ model_name: '', prompt: '' });
+          setHyperparams({ model_name: '', prompt: '', roi: null });
           resetJob();
         }}
         onDeploy={handleDeploy}
@@ -229,7 +252,7 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
           title="Upload Video for Training"
           subtitle={
             <>
-              Click here to upload a training video, then enter your{' '}
+              Click here to upload a training video, optionally draw an ROI, then enter your{' '}
               <span className="font-bold text-[var(--accent-main)]">Training Name &amp; Prompt</span>.
             </>
           }
@@ -245,6 +268,9 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
               videoUrl={selectedDatasetVideo}
               videoName={selectedDatasetVideoName}
               metadata={videoMetadata}
+              roi={hyperparams.roi}
+              onChangeRoi={setRoi}
+              onRoiInvalid={(msg) => onShowToast?.('warning', msg)}
               onMetadataLoaded={handleVideoMetadataLoaded}
               replaceLabel={isCameraSource ? 'Re-record Video' : 'Replace Video'}
               onReplaceVideo={() => {
@@ -260,16 +286,14 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
             <TrainingDetailsCard
               modelName={hyperparams.model_name}
               prompt={hyperparams.prompt}
-              baseDetector={hyperparams.base_detector}
               outputDir={hyperparams.output_dir}
               savedOutputDir={savedOutputDir}
-              workspaceDir={workspaceDir}
               defaultOutputDir={defaultOutputDir}
-              availableDetectors={availableDetectors}
+              roi={hyperparams.roi}
+              detectionSetup={detectionSetup}
               isStarting={isStarting}
               onChangeModelName={(val) => setHyperparams({ model_name: val })}
               onChangePrompt={(val) => setHyperparams({ prompt: val })}
-              onChangeDetector={(val) => setHyperparams({ base_detector: val })}
               onChangeOutputDir={(val) => setHyperparams({ output_dir: val })}
               onSaveOutputDir={async (val) => {
                 const res = await saveOutputFolder(val);
@@ -279,6 +303,7 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
                   onShowToast?.('error', res.error || 'Failed to save output folder');
                 }
               }}
+              onClearRoi={() => setRoi(null)}
               onStartTraining={handleStartFromCard}
               onClearVideo={() => {
                 setSelectedDatasetVideo(null, null);
@@ -294,7 +319,7 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
         <CameraOfflineCard
           onSwitchToVideo={() => onRequestSwitchMode?.('uploaded-video')}
           onRetryConnection={onRetryConnection}
-          onCanvasClick={() => {}}
+          onCanvasClick={() => { }}
           errorMessage={cameraError}
         />
       )}
@@ -303,7 +328,7 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
         <CameraStandbyCard
           onStartStream={onStartStream}
           onSwitchToVideo={() => onRequestSwitchMode?.('uploaded-video')}
-          onCanvasClick={() => {}}
+          onCanvasClick={() => { }}
         />
       )}
 
@@ -326,10 +351,7 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
             }}
           />
 
-          {/* Top-left Status Badge: LIVE STREAM or RECORDING (rounded-xl theme card, no oval) */}
-          <div className={`absolute top-3 left-3 z-30 flex items-center h-8 px-3 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border shadow-xs select-none ${
-            isRecording ? 'border-[var(--status-bad-border)]' : 'border-[var(--border-color)]'
-          }`}>
+          <div className={`absolute top-3 left-3 z-30 flex items-center h-8 px-3 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border shadow-xs select-none ${isRecording ? 'border-[var(--status-bad-border)]' : 'border-[var(--border-color)]'}`}>
             {isRecording ? (
               <div className="flex items-center gap-2 text-[var(--status-bad-text)] font-bold text-xs tracking-wide">
                 <span className="w-2 h-2 rounded-full bg-[var(--status-bad)] animate-pulse shrink-0" />
@@ -346,7 +368,6 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
             )}
           </div>
 
-          {/* Left-Side Vertical Toolbar: Stream, Record & Stop Stream */}
           <CameraLeftToolbar
             isStreaming={isStreaming}
             isRecording={isRecording}

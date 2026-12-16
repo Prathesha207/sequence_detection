@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useInferenceStore } from '../../store/inferenceStore';
+import { useTrainingStore } from '../../store/trainingStore';
 import { AnomalyStatus, DetectionMetrics, LogEntry, CameraConfig } from '../../types';
 import { Check, AlertCircle, Clock, CheckCircle2, Cpu, Layers, RefreshCw, Loader2, Trash2, X } from 'lucide-react';
 import { CameraImageAdjustmentsCard } from '../CameraImageAdjustmentsCard';
@@ -40,8 +41,14 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
   isRunning = false,
 }) => {
   const stats = useInferenceStore((state) => state.stats);
+  const sequenceHistory = useInferenceStore((state) => state.sequenceHistory);
   const activeModel = useInferenceStore((state) => state.activeModel);
   const availableModels = useInferenceStore((state) => state.availableModels);
+  const saveCameraInference = useTrainingStore((state) => state.saveCameraInference);
+  const saveOfflineInference = useTrainingStore((state) => state.saveOfflineInference);
+  const cycleState = stats.cycle_state ? String(stats.cycle_state).toUpperCase() : '';
+  const sequenceName = stats.sequence_name ? String(stats.sequence_name) : '';
+  const isSavingRun = isCameraSource ? (stats.saving_enabled ?? saveCameraInference) : saveOfflineInference;
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [selectingModel, setSelectingModel] = useState<string | null>(null);
   const [confirmDeleteModel, setConfirmDeleteModel] = useState<string | null>(null);
@@ -70,42 +77,42 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
     stats.verdict != null ||
     stats.final ||
     stats.status === 'processing' ||
-    stats.state === 'INSPECTING' ||
-    stats.state === 'STEP IN PROGRESS' ||
-    stats.state === 'OUT OF ORDER'
+    stats.ml_status === 'INSPECTING' ||
+    stats.ml_status === 'STEP IN PROGRESS' ||
+    stats.ml_status === 'OUT OF ORDER' ||
+    stats.status === 'INSPECTING' ||
+    stats.status === 'STEP IN PROGRESS' ||
+    stats.status === 'OUT OF ORDER'
   );
 
   const isInspectionActive = isCameraSource ? isCameraInferenceActive : isVideoLoaded;
 
   const rawSteps = Array.isArray(stats.steps) ? stats.steps : [];
   const mlSeq = Array.isArray(stats.sequence) ? stats.sequence : [];
-  const statusBar = stats.status_bar;
   const orderDone: number[] = Array.isArray(stats.order_done)
     ? stats.order_done.map(Number)
-    : Array.isArray(statusBar?.order_done)
-      ? statusBar.order_done.map(Number)
-      : mlSeq.every((x: any) => typeof x === 'number')
-        ? mlSeq.map(Number)
-        : [];
+    : mlSeq.every((x: any) => typeof x === 'number')
+      ? mlSeq.map(Number)
+      : [];
   const verdict = stats.verdict ?? null;
-  const mlStatus = String(statusBar?.status || stats.state || stats.status || '');
+  const mlStatus = String(stats.ml_status || stats.status || '');
   const anomalies: string[] = Array.isArray(stats.anomalies) ? stats.anomalies : [];
   const isAnomaly =
     mlStatus === 'OUT OF ORDER' ||
     mlStatus === 'ANOMALY' ||
     verdict === 'ANOMALY';
   const isOrderWarning = Boolean(
-    (stats.warnings && Object.keys(stats.warnings).length > 0) ||
+    (Array.isArray(stats.warnings) && stats.warnings.length > 0) ||
     mlSeq.some((s: any) => typeof s === 'object' && s.kind === 'warning')
   );
 
   const modelName = isInspectionActive
-    ? (stats.model || statusBar?.model || activeModel || '')
+    ? (stats.model || activeModel || '')
     : (activeModel || '');
 
-  // Render ML 1.0.7 step state verbatim
   const stepsToRender = useMemo(() => {
-    if ((!modelName && !isInspectionActive) || rawSteps.length === 0) return [];
+    const sourceList = rawSteps.length > 0 ? rawSteps : mlSeq.filter((s: any) => typeof s === 'object' && s !== null);
+    if ((!modelName && !isInspectionActive) || sourceList.length === 0) return [];
 
     const byStep = new Map<number, any>();
     for (const item of mlSeq) {
@@ -115,7 +122,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
       }
     }
 
-    return rawSteps.map((s: any, idx: number) => {
+    return sourceList.map((s: any, idx: number) => {
       const stepId = Number(s.step ?? s.id ?? idx + 1);
       const seqItem = byStep.get(stepId);
       const src = seqItem ? { ...s, ...seqItem } : s;
@@ -168,7 +175,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
     });
   }, [modelName, isInspectionActive, rawSteps, mlSeq]);
 
-  const totalSteps = Number(statusBar?.steps_total ?? stats.steps_total ?? stepsToRender.length ?? 0);
+  const totalSteps = Number(stats.steps_total ?? stepsToRender.length ?? 0);
   const trainedOrder = stepsToRender.map((s) => s.id);
 
   // Video frames and telemetry
@@ -176,7 +183,6 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
   const rawProgress = Number(stats.progress || 0);
 
   const doneCount = Number(
-    statusBar?.steps_done ??
     stats.steps_done ??
     orderDone.length ??
     0
@@ -199,7 +205,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
   const activeBarPercent = isCameraSource ? (isFinished ? 100 : stepPercent) : Math.max(stepPercent, videoProgress);
 
   const displayFps = Number(stats.fps || metrics?.fps || 0);
-  const rawLatency = stats.frame_ms ?? metrics?.inferenceTimeMs;
+  const rawLatency = stats.latency_ms?.total ?? metrics?.inferenceTimeMs;
   const displayLatency = rawLatency != null && Number.isFinite(Number(rawLatency)) ? Math.round(Number(rawLatency)) : 0;
 
   const isConnected = Boolean(isCameraConnected);
@@ -261,8 +267,8 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
                 <p className="text-[11px] text-[var(--text-muted)] leading-snug mt-0.5">
                   {modelName
                     ? (isCameraSource
-                        ? 'Press START INFERENCE to begin live camera inspection.'
-                        : 'Upload a video to load sequence steps and start inference.')
+                      ? 'Press START INFERENCE to begin live camera inspection.'
+                      : 'Upload a video to load sequence steps and start inference.')
                     : 'Choose a trained or pre-trained model below to begin.'}
                 </p>
               </div>
@@ -331,24 +337,22 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
                         void handleSelectTrainedModel(mName);
                       }
                     }}
-                    className={`group w-full text-left px-3 py-2.5 rounded-lg border transition-all flex items-center justify-between gap-2 ${
-                      hasError
-                        ? 'bg-[var(--bg-card-subtle)]/40 border-[var(--border-color)] opacity-75'
-                        : isSelected
-                          ? 'bg-[var(--accent-main)]/8 border-[var(--accent-main)]/50 shadow-xs cursor-pointer'
-                          : 'bg-[var(--bg-card-subtle)]/60 border-[var(--border-color)] hover:border-[var(--accent-main)]/40 hover:bg-[var(--bg-card-subtle)] cursor-pointer'
-                    }`}
+                    className={`group w-full text-left px-3 py-2.5 rounded-lg border transition-all flex items-center justify-between gap-2 ${hasError
+                      ? 'bg-[var(--bg-card-subtle)]/40 border-[var(--border-color)] opacity-75'
+                      : isSelected
+                        ? 'bg-[var(--accent-main)]/8 border-[var(--accent-main)]/50 shadow-xs cursor-pointer'
+                        : 'bg-[var(--bg-card-subtle)]/60 border-[var(--border-color)] hover:border-[var(--accent-main)]/40 hover:bg-[var(--bg-card-subtle)] cursor-pointer'
+                      }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
-                          className={`w-2 h-2 rounded-sm shrink-0 ${
-                            hasError
-                              ? 'bg-[var(--status-anomaly-text)]'
-                              : isSelected
-                                ? 'bg-[var(--accent-main)]'
-                                : 'bg-[var(--border-color)] group-hover:bg-[var(--accent-main)]/60'
-                          }`}
+                          className={`w-2 h-2 rounded-sm shrink-0 ${hasError
+                            ? 'bg-[var(--status-anomaly-text)]'
+                            : isSelected
+                              ? 'bg-[var(--accent-main)]'
+                              : 'bg-[var(--border-color)] group-hover:bg-[var(--accent-main)]/60'
+                            }`}
                         />
                         <span className="text-xs font-bold text-[var(--text-primary)] truncate">
                           {mName}
@@ -467,291 +471,362 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
     <aside className="w-full lg:w-[350px] xl:w-[360px] flex-shrink-0 self-start max-h-full flex flex-col min-h-0">
       <div className="bg-[var(--bg-card)] border border-[var(--border-color)] rounded-xl p-3.5 shadow-sm text-[var(--text-primary)] flex flex-col max-h-full min-h-0 overflow-hidden">
 
-      {/* 1. Compact Header */}
-      <header className="flex justify-between items-baseline gap-2 pb-1 shrink-0">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 min-w-0">
-            <h2 className="text-base font-extrabold tracking-tight">Sequence</h2>
-            {mlStatus && mlStatus !== 'IDLE' && (
-              <span
-                className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wider border shrink-0 ${
-                  hasAnomaly
+        {/* 1. Compact Header */}
+        <header className="flex justify-between items-baseline gap-2 pb-1 shrink-0">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+              <h2 className="text-base font-extrabold tracking-tight">Sequence</h2>
+              {sequenceName && (
+                <span className="px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold bg-[var(--accent-main)]/10 text-[var(--accent-main)] border border-[var(--accent-main)]/30 shrink-0">
+                  {sequenceName}
+                </span>
+              )}
+              {cycleState && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wider border shrink-0 ${cycleState === 'ACTIVE'
+                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                    : cycleState === 'ABORTED'
+                      ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
+                      : 'bg-slate-500/10 text-[var(--text-muted)] border-[var(--border-color)]'
+                    }`}
+                >
+                  {cycleState}
+                </span>
+              )}
+              {mlStatus && mlStatus !== 'IDLE' && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wider border shrink-0 ${hasAnomaly
                     ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
                     : hasProvisionalWarning || mlStatus === 'STEP IN PROGRESS' || verdict === 'UNCERTAIN'
                       ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
                       : verdict === 'NORMAL'
                         ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
                         : 'bg-[var(--bg-card-subtle)] text-[var(--text-muted)] border-[var(--border-color)]'
-                }`}
-              >
-                {verdict || mlStatus}
-              </span>
-            )}
-          </div>
-          <p className="text-[11px] text-[var(--text-muted)] truncate block font-medium" title={modelName}>
-            {modelName} · {totalSteps} steps
-          </p>
-        </div>
-        <div className="font-mono text-xs flex items-baseline gap-1 shrink-0">
-          <span className="text-sm font-extrabold text-[var(--accent-main)]">{doneCount}</span>
-          <span className="text-xs text-[var(--text-muted)] font-normal">of</span>
-          <span className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400">{totalSteps}</span>
-          <span className="text-xs font-bold text-[var(--accent-main)] ml-0.5">({activeBarPercent}%)</span>
-        </div>
-      </header>
-
-      {/* 2. Compact Total Video Progress Bar in Theme Color */}
-      <div className="h-2 w-full bg-slate-100 dark:bg-slate-800 rounded-full my-2 overflow-hidden border border-[var(--border-color)] shrink-0">
-        <div
-          className="h-full transition-all duration-200"
-          style={{
-            width: `${activeBarPercent}%`,
-            backgroundColor: 'var(--accent-main)',
-          }}
-        />
-      </div>
-
-      {/* 3. Live Telemetry Strip: FPS in theme color, Latency, Frames */}
-      <div className="flex items-center justify-between px-2.5 py-1.5 bg-slate-50 dark:bg-slate-900/60 rounded-lg border border-[var(--border-color)] text-[11px] font-mono text-[var(--text-secondary)] mb-3 shrink-0">
-        <div className="flex items-center gap-1">
-          <span className="text-[var(--text-muted)]">FPS:</span>
-          <b className="text-[var(--accent-main)]">{displayFps > 0 ? displayFps.toFixed(1) : '0.0'}</b>
-        </div>
-        <div className="flex items-center gap-1">
-          <span className="text-[var(--text-muted)]">Latency:</span>
-          <b>{displayLatency}ms</b>
-        </div>
-        <div className="flex items-center gap-1">
-          <span className="text-[var(--text-muted)]">Frames:</span>
-          <b>#{framesCount}</b>
-        </div>
-      </div>
-
-      {/* 4. Verdict / Live Status Box */}
-      {(isFinished || hasAnomaly || hasProvisionalWarning) && (
-        <section
-          className={`mb-3 p-3 rounded-lg border text-xs shrink-0 ${hasAnomaly
-            ? 'bg-rose-50 border-rose-200 text-rose-900 dark:bg-rose-950/40 dark:border-rose-900 dark:text-rose-200'
-            : hasProvisionalWarning || verdict === 'UNCERTAIN'
-              ? 'bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-200'
-              : 'bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-900 dark:text-emerald-200'
-            }`}
-        >
-          <div className="flex items-center gap-1.5 font-bold text-sm">
-            {hasAnomaly ? (
-              <>
-                <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                <span className="text-rose-700 dark:text-rose-300">{verdict || mlStatus || 'OUT OF ORDER'}</span>
-              </>
-            ) : hasProvisionalWarning || verdict === 'UNCERTAIN' ? (
-              <>
-                <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                <span className="text-amber-700 dark:text-amber-300">{verdict || mlStatus}</span>
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span className="text-emerald-700 dark:text-emerald-300">{verdict || mlStatus}</span>
-              </>
-            )}
-          </div>
-          {anomalies.length > 0 && (
-            <ul className="mt-1 text-[11px] leading-tight space-y-0.5 list-disc list-inside">
-              {anomalies.map((a, i) => (
-                <li key={i}>{a}</li>
-              ))}
-            </ul>
-          )}
-          <div className="mt-1.5 text-[10px] font-mono opacity-90">
-            Order done: {orderDone.length > 0 ? orderDone.join(' → ') : 'none'}
-            {(stats.seconds ?? stats.t) != null && Number(stats.seconds ?? stats.t) > 0 && ` · ${Number(stats.seconds ?? stats.t).toFixed(1)} s`}
-            {framesCount > 0 && ` · ${framesCount} frames`}
-          </div>
-        </section>
-      )}
-
-      {/* 5. Connected Steps Timeline */}
-      <ol className="relative pl-0 my-1.5 list-none space-y-0.5 flex-1 min-h-0 max-h-[290px] overflow-y-auto custom-scrollbar pr-1">
-        {stepsToRender.map((s, idx) => {
-          const isDone = s.st === 'done';
-          const isOoo = s.st === 'ooo';
-          const isUndone = s.st === 'undone';
-          const isWarning = s.st === 'warning';
-          const isUncertain = s.st === 'uncertain';
-          const isConfirming = s.st === 'confirming';
-          const isTaken = s.st === 'taken';
-          const isDoing = s.st === 'doing';
-          const isActive = isDoing || isTaken;
-          const isMissing = s.st === 'missing';
-          const isWaiting = s.st === 'waiting';
-          const isLast = idx === stepsToRender.length - 1;
-          const nextSt = !isLast ? stepsToRender[idx + 1].st : '';
-
-          return (
-            <li key={s.id} className="flex gap-2.5 relative pb-3 text-xs">
-
-              {/* Vertical Connecting Line */}
-              {!isLast && (
-                <div
-                  className={`absolute left-[11px] top-[24px] bottom-0 w-[2px] transition-colors ${isDone && (nextSt === 'done' || nextSt === 'doing' || nextSt === 'taken' || nextSt === 'confirming')
-                    ? 'bg-emerald-500'
-                    : (nextSt === 'ooo' || nextSt === 'undone')
-                      ? 'bg-rose-500'
-                      : (nextSt === 'warning' || nextSt === 'uncertain')
-                        ? 'bg-amber-500'
-                        : 'bg-slate-200 dark:bg-slate-700'
                     }`}
-                />
+                >
+                  {verdict || mlStatus}
+                </span>
               )}
-
-              {/* Step Node Icon */}
-              <div
-                style={s.color ? { borderColor: s.color } : undefined}
-                className={`relative z-10 flex-none w-6 h-6 rounded-full border-2 flex items-center justify-center font-bold text-xs transition-all ${isDone
-                  ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
-                  : (isOoo || isUndone)
-                    ? 'bg-rose-600 border-rose-600 text-white shadow-xs animate-pulse'
-                    : (isWarning || isUncertain)
-                      ? 'bg-amber-500 border-amber-500 text-white shadow-xs'
-                      : isConfirming
-                        ? 'border-2 border-[var(--accent-main)] bg-[var(--accent-main)]/10 text-[var(--accent-main)]'
-                        : isActive
-                          ? 'border-2 border-amber-500 bg-[var(--bg-card)] text-amber-500'
-                          : 'bg-[var(--bg-card)] border-slate-300 dark:border-slate-700 text-slate-400'
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold border shrink-0 ${isSavingRun
+                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                  : 'bg-[var(--bg-card-subtle)] text-[var(--text-muted)] border-[var(--border-color)]'
                   }`}
               >
-                {isDone ? (
-                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-                ) : (isOoo || isUndone || isWarning) ? (
-                  <span className="font-extrabold text-[11px]">!</span>
-                ) : isUncertain ? (
-                  <span className="font-extrabold text-[11px]">?</span>
-                ) : isConfirming ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : isActive ? (
-                  <div className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping" />
-                ) : isMissing ? (
-                  <span className="text-[10px]">-</span>
-                ) : (
-                  <span className="text-[10px]">{s.id}</span>
-                )}
-              </div>
-
-              {/* Step Details */}
-              <div className="flex-1 min-w-0 pt-0.5">
-                <b className={`block text-xs font-bold leading-tight ${isConfirming ? 'text-[var(--accent-main)]' : (isActive || isWarning || isUncertain) ? 'text-amber-600 dark:text-amber-400' : isMissing ? 'text-[var(--text-muted)]' : ''}`}>
-                  {s.label}
-                </b>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex flex-wrap items-center gap-1">
-                  {isDone && (
-                    <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                      {s.rawKind.replace(/_/g, ' ')}
-                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
-                      {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
-                      {s.det != null ? ` · ${s.det}%` : ''}
-                    </span>
-                  )}
-                  {isConfirming && (
-                    <span className="text-[var(--accent-main)] font-bold flex items-center gap-1">
-                      <Clock className="w-3 h-3" />
-                      {s.rawKind.replace(/_/g, ' ')}{s.at != null ? ` (${formatSeconds(s.at)})` : ''}
-                    </span>
-                  )}
-                  {isActive && (
-                    <span className="text-amber-600 dark:text-amber-400 font-bold flex items-center gap-1">
-                      <Clock className="w-3 h-3" /> {s.rawKind.replace(/_/g, ' ')}{s.at != null ? ` (${formatSeconds(s.at)})` : ''}
-                    </span>
-                  )}
-                  {(isWarning || isUncertain) && (
-                    <span className="text-amber-600 dark:text-amber-400 font-bold">
-                      {s.rawKind.replace(/_/g, ' ')}
-                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
-                      {s.det != null ? ` · ${s.det}%` : ''}
-                    </span>
-                  )}
-                  {isOoo && (
-                    <span className="text-rose-600 dark:text-rose-400 font-semibold">
-                      {s.rawKind.replace(/_/g, ' ')}
-                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
-                      {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
-                      {s.det != null ? ` · ${s.det}%` : ''}
-                    </span>
-                  )}
-                  {isUndone && (
-                    <span className="text-rose-600 dark:text-rose-400 font-semibold">
-                      {s.rawKind.replace(/_/g, ' ')}
-                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
-                      {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
-                      {s.det != null ? ` · ${s.det}%` : ''}
-                    </span>
-                  )}
-                  {isMissing && (
-                    <span>
-                      {s.rawKind.replace(/_/g, ' ')}
-                      {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
-                      {s.det != null ? ` · ${s.det}%` : ''}
-                    </span>
-                  )}
-                  {isWaiting && <span>{s.rawKind.replace(/_/g, ' ')}</span>}
-                </div>
-                {s.note && (
-                  <span className={`block text-[11px] font-bold mt-0.5 ${isWarning || isUncertain ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                    {s.note}
-                  </span>
-                )}
-              </div>
-            </li>
-          );
-        })}
-      </ol>
-
-      {/* 6. Sequence Order Verification Chips */}
-      <div className="pt-2.5 border-t border-[var(--border-color)] mt-1 shrink-0">
-        <h3 className="text-[10px] font-bold text-[var(--text-muted)] uppercase tracking-wider mb-2">
-          Sequence Order Verification
-        </h3>
-
-        {/* Trained Order Row */}
-        <div className="flex items-center gap-2.5 text-xs mb-1.5">
-          <span className="w-12 text-[var(--text-muted)] font-semibold text-[11px]">Trained</span>
-          <div className="flex gap-1.5 flex-wrap">
-            {trainedOrder.map((stepNum) => (
-              <span
-                key={stepNum}
-                className="w-6 h-6 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 flex items-center justify-center font-bold text-[11px]"
-              >
-                {stepNum}
+                {isSavingRun ? 'SAVE ON' : 'NO SAVE'}
               </span>
-            ))}
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)] truncate block font-medium" title={modelName}>
+              {modelName} · {totalSteps} steps
+            </p>
+          </div>
+          <div className="font-mono text-xs flex items-baseline gap-1 shrink-0">
+            <span className="text-sm font-extrabold text-[var(--accent-main)]">{doneCount}</span>
+            <span className="text-xs text-[var(--text-muted)] font-normal">of</span>
+            <span className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400">{totalSteps}</span>
+            <span className="text-xs font-bold text-[var(--accent-main)] ml-0.5">({activeBarPercent}%)</span>
+          </div>
+        </header>
+
+        {/* 2. Compact Total Video Progress Bar in Theme Color */}
+        <div className="h-2 w-full bg-slate-100 dark:bg-slate-800 rounded-full my-2 overflow-hidden border border-[var(--border-color)] shrink-0">
+          <div
+            className="h-full transition-all duration-200"
+            style={{
+              width: `${activeBarPercent}%`,
+              backgroundColor: 'var(--accent-main)',
+            }}
+          />
+        </div>
+
+        {/* 3. Live Telemetry Strip: FPS in theme color, Latency, Frames */}
+        <div className="flex items-center justify-between px-2.5 py-1.5 bg-slate-50 dark:bg-slate-900/60 rounded-lg border border-[var(--border-color)] text-[11px] font-mono text-[var(--text-secondary)] mb-3 shrink-0">
+          <div className="flex items-center gap-1">
+            <span className="text-[var(--text-muted)]">FPS:</span>
+            <b className="text-[var(--accent-main)]">{displayFps > 0 ? displayFps.toFixed(1) : '0.0'}</b>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[var(--text-muted)]">Latency:</span>
+            <b>{displayLatency}ms</b>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[var(--text-muted)]">Frames:</span>
+            <b>#{framesCount}</b>
           </div>
         </div>
 
-        {/* Done Order Row */}
-        <div className="flex items-center gap-2.5 text-xs">
-          <span className="w-12 text-[var(--text-muted)] font-semibold text-[11px]">Done</span>
-          <div className="flex gap-1.5 flex-wrap">
-            {orderDone.length > 0 ? (
-              orderDone.map((stepNum, idx) => {
-                const stEntry = stepsToRender.find((s) => s.id === stepNum);
-                const isOk = stEntry ? (stEntry.inOrder !== false && stEntry.st === 'done') : false;
-                return (
-                  <span
-                    key={idx}
-                    className={`w-6 h-6 rounded-md flex items-center justify-center font-bold text-[11px] border ${isOk
-                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
-                      : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border-rose-300 dark:border-rose-800 animate-pulse'
-                      }`}
-                  >
-                    {stepNum}
-                  </span>
-                );
-              })
-            ) : (
-              <span className="text-slate-400 text-xs italic">none yet</span>
+        {/* 4. Verdict / Live Status Box */}
+        {(isFinished || hasAnomaly || hasProvisionalWarning) && (
+          <section
+            className={`mb-3 p-3 rounded-lg border text-xs shrink-0 ${hasAnomaly
+              ? 'bg-rose-50 border-rose-200 text-rose-900 dark:bg-rose-950/40 dark:border-rose-900 dark:text-rose-200'
+              : hasProvisionalWarning || verdict === 'UNCERTAIN'
+                ? 'bg-amber-50 border-amber-200 text-amber-900 dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-200'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-900 dark:text-emerald-200'
+              }`}
+          >
+            <div className="flex items-center gap-1.5 font-bold text-sm">
+              {hasAnomaly ? (
+                <>
+                  <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                  <span className="text-rose-700 dark:text-rose-300">{verdict || mlStatus || 'OUT OF ORDER'}</span>
+                </>
+              ) : hasProvisionalWarning || verdict === 'UNCERTAIN' ? (
+                <>
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span className="text-amber-700 dark:text-amber-300">{verdict || mlStatus}</span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span className="text-emerald-700 dark:text-emerald-300">{verdict || mlStatus}</span>
+                </>
+              )}
+            </div>
+            {anomalies.length > 0 && (
+              <ul className="mt-1 text-[11px] leading-tight space-y-0.5 list-disc list-inside">
+                {anomalies.map((a, i) => (
+                  <li key={i}>{a}</li>
+                ))}
+              </ul>
             )}
+            <div className="mt-1.5 text-[10px] font-mono opacity-90">
+              Order done: {orderDone.length > 0 ? orderDone.join(' → ') : 'none'}
+              {(stats.seconds ?? stats.t) != null && Number(stats.seconds ?? stats.t) > 0 && ` · ${Number(stats.seconds ?? stats.t).toFixed(1)} s`}
+              {framesCount > 0 && ` · ${framesCount} frames`}
+            </div>
+          </section>
+        )}
+
+        {/* 5. Connected Steps Timeline */}
+        <ol className="relative pl-0 my-1.5 list-none space-y-0.5 flex-1 min-h-0 max-h-[290px] overflow-y-auto custom-scrollbar pr-1">
+          {stepsToRender.map((s, idx) => {
+            const isDone = s.st === 'done';
+            const isOoo = s.st === 'ooo';
+            const isUndone = s.st === 'undone';
+            const isWarning = s.st === 'warning';
+            const isUncertain = s.st === 'uncertain';
+            const isConfirming = s.st === 'confirming';
+            const isTaken = s.st === 'taken';
+            const isDoing = s.st === 'doing';
+            const isActive = isDoing || isTaken;
+            const isMissing = s.st === 'missing';
+            const isWaiting = s.st === 'waiting';
+            const isLast = idx === stepsToRender.length - 1;
+            const nextSt = !isLast ? stepsToRender[idx + 1].st : '';
+
+            return (
+              <li key={s.id} className="flex gap-2.5 relative pb-3 text-xs">
+
+                {/* Vertical Connecting Line */}
+                {!isLast && (
+                  <div
+                    className={`absolute left-[11px] top-[24px] bottom-0 w-[2px] transition-colors ${isDone && (nextSt === 'done' || nextSt === 'doing' || nextSt === 'taken' || nextSt === 'confirming')
+                      ? 'bg-emerald-500'
+                      : (nextSt === 'ooo' || nextSt === 'undone')
+                        ? 'bg-rose-500'
+                        : (nextSt === 'warning' || nextSt === 'uncertain')
+                          ? 'bg-amber-500'
+                          : 'bg-slate-200 dark:bg-slate-700'
+                      }`}
+                  />
+                )}
+
+                {/* Step Node Icon */}
+                <div
+                  style={s.color ? { borderColor: s.color } : undefined}
+                  className={`relative z-10 flex-none w-6 h-6 rounded-full border-2 flex items-center justify-center font-bold text-xs transition-all ${isDone
+                    ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                    : (isOoo || isUndone)
+                      ? 'bg-rose-600 border-rose-600 text-white shadow-xs animate-pulse'
+                      : (isWarning || isUncertain)
+                        ? 'bg-amber-500 border-amber-500 text-white shadow-xs'
+                        : isConfirming
+                          ? 'border-2 border-[var(--accent-main)] bg-[var(--accent-main)]/10 text-[var(--accent-main)]'
+                          : isActive
+                            ? 'border-2 border-amber-500 bg-[var(--bg-card)] text-amber-500'
+                            : 'bg-[var(--bg-card)] border-slate-300 dark:border-slate-700 text-slate-400'
+                    }`}
+                >
+                  {isDone ? (
+                    <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                  ) : (isOoo || isUndone || isWarning) ? (
+                    <span className="font-extrabold text-[11px]">!</span>
+                  ) : isUncertain ? (
+                    <span className="font-extrabold text-[11px]">?</span>
+                  ) : isConfirming ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : isActive ? (
+                    <div className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping" />
+                  ) : isMissing ? (
+                    <span className="text-[10px]">-</span>
+                  ) : (
+                    <span className="text-[10px]">{s.id}</span>
+                  )}
+                </div>
+
+                {/* Step Details */}
+                <div className="flex-1 min-w-0 pt-0.5">
+                  <b className={`block text-xs font-bold leading-tight ${isConfirming ? 'text-[var(--accent-main)]' : (isActive || isWarning || isUncertain) ? 'text-amber-600 dark:text-amber-400' : isMissing ? 'text-[var(--text-muted)]' : ''}`}>
+                    {s.label}
+                  </b>
+                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5 flex flex-wrap items-center gap-1">
+                    {isDone && (
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                        {s.rawKind.replace(/_/g, ' ')}
+                        {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                        {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
+                        {s.det != null ? ` · ${s.det}%` : ''}
+                      </span>
+                    )}
+                    {isConfirming && (
+                      <span className="text-[var(--accent-main)] font-bold flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        {s.rawKind.replace(/_/g, ' ')}{s.at != null ? ` (${formatSeconds(s.at)})` : ''}
+                      </span>
+                    )}
+                    {isActive && (
+                      <span className="text-amber-600 dark:text-amber-400 font-bold flex items-center gap-1">
+                        <Clock className="w-3 h-3" /> {s.rawKind.replace(/_/g, ' ')}{s.at != null ? ` (${formatSeconds(s.at)})` : ''}
+                      </span>
+                    )}
+                    {(isWarning || isUncertain) && (
+                      <span className="text-amber-600 dark:text-amber-400 font-bold">
+                        {s.rawKind.replace(/_/g, ' ')}
+                        {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                        {s.det != null ? ` · ${s.det}%` : ''}
+                      </span>
+                    )}
+                    {isOoo && (
+                      <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                        {s.rawKind.replace(/_/g, ' ')}
+                        {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                        {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
+                        {s.det != null ? ` · ${s.det}%` : ''}
+                      </span>
+                    )}
+                    {isUndone && (
+                      <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                        {s.rawKind.replace(/_/g, ' ')}
+                        {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                        {s.took != null ? ` · ${formatSeconds(s.took)}` : ''}
+                        {s.det != null ? ` · ${s.det}%` : ''}
+                      </span>
+                    )}
+                    {isMissing && (
+                      <span>
+                        {s.rawKind.replace(/_/g, ' ')}
+                        {s.at != null ? ` · ${formatSeconds(s.at)}` : ''}
+                        {s.det != null ? ` · ${s.det}%` : ''}
+                      </span>
+                    )}
+                    {isWaiting && <span>{s.rawKind.replace(/_/g, ' ')}</span>}
+                  </div>
+                  {s.note && (
+                    <span
+                      className={`block text-[11px] mt-0.5 ${isOoo || isUndone || isMissing
+                        ? 'font-bold text-rose-600 dark:text-rose-400'
+                        : isWarning || isUncertain
+                          ? 'font-bold text-amber-600 dark:text-amber-400'
+                          : 'text-[var(--text-muted)]'
+                        }`}
+                    >
+                      {s.note}
+                    </span>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+
+        {/* 6. Sequence Order Verification Chips */}
+        <div className="pt-2.5 border-t border-[var(--border-color)] mt-1 shrink-0">
+          <h3 className="text-[10px] font-bold text-[var(--text-muted)] uppercase tracking-wider mb-2">
+            Sequence Order Verification
+          </h3>
+
+          {/* Trained Order Row */}
+          <div className="flex items-center gap-2.5 text-xs mb-1.5">
+            <span className="w-12 text-[var(--text-muted)] font-semibold text-[11px]">Trained</span>
+            <div className="flex gap-1.5 flex-wrap">
+              {trainedOrder.map((stepNum) => (
+                <span
+                  key={stepNum}
+                  className="w-6 h-6 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 flex items-center justify-center font-bold text-[11px]"
+                >
+                  {stepNum}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {/* Done Order Row */}
+          <div className="flex items-center gap-2.5 text-xs">
+            <span className="w-12 text-[var(--text-muted)] font-semibold text-[11px]">Done</span>
+            <div className="flex gap-1.5 flex-wrap">
+              {orderDone.length > 0 ? (
+                orderDone.map((stepNum, idx) => {
+                  const stEntry = stepsToRender.find((s) => s.id === stepNum);
+                  const isOk = stEntry ? (stEntry.inOrder !== false && stEntry.st === 'done') : false;
+                  return (
+                    <span
+                      key={idx}
+                      className={`w-6 h-6 rounded-md flex items-center justify-center font-bold text-[11px] border ${isOk
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
+                        : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border-rose-300 dark:border-rose-800 animate-pulse'
+                        }`}
+                    >
+                      {stepNum}
+                    </span>
+                  );
+                })
+              ) : (
+                <span className="text-slate-400 text-xs italic">none yet</span>
+              )}
+            </div>
           </div>
         </div>
-      </div>
+
+        {/* 7. Continuous Run Sequence History (camera multi-sequence) */}
+        {sequenceHistory.length > 0 && (
+          <div className="pt-2.5 border-t border-[var(--border-color)] mt-2.5 shrink-0">
+            <div className="flex items-center justify-between mb-1.5">
+              <h3 className="text-[10px] font-bold text-[var(--text-muted)] uppercase tracking-wider">
+                Completed Sequences ({sequenceHistory.length})
+              </h3>
+            </div>
+            <div className="space-y-1 max-h-[115px] overflow-y-auto custom-scrollbar pr-1">
+              {sequenceHistory.map((item) => {
+                const isBad = item.verdict === 'ANOMALY' || item.verdict === 'ABORTED';
+                return (
+                  <div
+                    key={`${item.sequence_index}-${item.completed_at}`}
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded-md bg-[var(--bg-card-subtle)] border border-[var(--border-color)] text-[11px]"
+                  >
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span className="font-mono font-bold text-[var(--text-primary)]">{item.sequence_name}</span>
+                      <span className="text-[10px] text-[var(--text-muted)]">{item.completed_at}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-[9.5px] font-mono text-[var(--text-muted)]">
+                        {item.output_dir ? 'Saved' : 'Unsaved'}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold border ${isBad
+                          ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
+                          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                          }`}
+                      >
+                        {item.verdict}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
       </div>
     </aside>

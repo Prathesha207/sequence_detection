@@ -12,10 +12,14 @@ import {
   AlertCircle,
   Radio,
   Lock,
+  FolderOpen,
+  Save,
 } from 'lucide-react';
 
 import { Modal, Button } from './ui';
 import { cameraService, type CameraData } from './service/cameraService';
+import { FolderBrowserModal } from './training/FolderBrowserModal';
+import { useTrainingStore } from '../store/trainingStore';
 
 interface CameraSettingsModalProps {
   isOpen: boolean;
@@ -86,6 +90,16 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
   const [newType, setNewType] = useState<'usb' | 'ip'>('usb');
   const [newIp, setNewIp] = useState('');
   const [detectedUsb, setDetectedUsb] = useState<HwDevice | null>(null);
+  const [isFolderBrowserOpen, setIsFolderBrowserOpen] = useState(false);
+
+  const savedOutputDir = useTrainingStore((s) => s.savedOutputDir);
+  const defaultOutputDir = useTrainingStore((s) => s.defaultOutputDir);
+  const saveCameraInference = useTrainingStore((s) => s.saveCameraInference);
+  const saveOfflineInference = useTrainingStore((s) => s.saveOfflineInference);
+  const storagePaths = useTrainingStore((s) => s.storagePaths);
+  const fetchTrainingConfig = useTrainingStore((s) => s.fetchTrainingConfig);
+  const saveOutputFolder = useTrainingStore((s) => s.saveOutputFolder);
+  const saveStoragePrefs = useTrainingStore((s) => s.saveStoragePrefs);
 
   const onReconnectRef = useRef(onReconnect);
   onReconnectRef.current = onReconnect;
@@ -184,7 +198,8 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
     }
     refreshAll();
     scanUsbDevices();
-  }, [isOpen, config.connected, config.id, refreshAll, scanUsbDevices, config]);
+    void fetchTrainingConfig();
+  }, [isOpen, config.connected, config.id, refreshAll, scanUsbDevices, fetchTrainingConfig, config]);
 
   // Connect to a SAVED camera row
   const handleConnectSaved = async (row: SavedCameraRow) => {
@@ -470,6 +485,68 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+
+                {/* Output Storage & Auto-Save Controls */}
+                <div className="sm:col-span-2 space-y-2 pt-2 border-t border-[var(--border-color)]/60">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Save className="w-3 h-3 text-[var(--accent-pond)]" />
+                      <span className="text-[10px] font-bold text-[var(--text-secondary)]">
+                        Output Folder (Training, Inference &amp; Recordings)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRecording}
+                      onClick={() => setIsFolderBrowserOpen(true)}
+                      className="px-2 py-0.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-card)] text-[10px] font-bold text-[var(--accent-pond)] hover:border-[var(--accent-pond)] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <FolderOpen className="w-3 h-3" />
+                      Browse
+                    </button>
+                  </div>
+                  <div className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-color)] text-[10px] font-mono text-[var(--text-primary)] truncate" title={savedOutputDir || defaultOutputDir || ''}>
+                    {savedOutputDir || defaultOutputDir || 'Default App Folder'}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isRecording}
+                      onClick={() => void saveStoragePrefs({ save_camera_inference: !saveCameraInference })}
+                      className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer disabled:opacity-50 ${saveCameraInference
+                        ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-[var(--bg-card)] border-[var(--border-color)] text-[var(--text-muted)]'
+                        }`}
+                    >
+                      <div className="flex items-center justify-between text-[10px] font-bold">
+                        <span>Camera Sequence Save</span>
+                        <span>{saveCameraInference ? 'SAVE' : "DON'T SAVE"}</span>
+                      </div>
+                      <div className="text-[9px] opacity-80 truncate">
+                        raw + annotated per sequence_001, 002...
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isRecording}
+                      onClick={() => void saveStoragePrefs({ save_offline_inference: !saveOfflineInference })}
+                      className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer disabled:opacity-50 ${saveOfflineInference
+                        ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-[var(--bg-card)] border-[var(--border-color)] text-[var(--text-muted)]'
+                        }`}
+                    >
+                      <div className="flex items-center justify-between text-[10px] font-bold">
+                        <span>Offline Video Save</span>
+                        <span>{saveOfflineInference ? 'SAVE' : "DON'T SAVE"}</span>
+                      </div>
+                      <div className="text-[9px] opacity-80 truncate">
+                        {storagePaths.offline_inference_dir || 'sequence_inference/offline'}
+                      </div>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1007,6 +1084,20 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
           </div>
         )}
       </div>
+
+      <FolderBrowserModal
+        isOpen={isFolderBrowserOpen}
+        onClose={() => setIsFolderBrowserOpen(false)}
+        initialPath={savedOutputDir || defaultOutputDir || ''}
+        defaultPath={defaultOutputDir || ''}
+        onSelect={async (path) => {
+          const res = await saveOutputFolder(path);
+          if (!res.ok) {
+            setErrorMessage(res.error || 'Failed to update output folder');
+          }
+          setIsFolderBrowserOpen(false);
+        }}
+      />
     </Modal>
   );
 };

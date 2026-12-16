@@ -1,0 +1,3 @@
+[console_scripts]
+sop-seq-setup-detection = sop_sequence.setup_detection:main
+sop-seq-train = sop_sequence.train:main

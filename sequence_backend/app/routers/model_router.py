@@ -29,22 +29,6 @@ def list_models():
         raise HTTPException(status_code=500, detail=f"Failed to list models: {e}")
 
 
-@router.get("/active")
-def get_active_model():
-    """Get the currently configured active sequence model and its steps."""
-    try:
-        active = seqinf.resolve_model_name()
-        return {
-            "model": active,
-            "steps": seqinf.model_steps(active),
-            "preflight": seqinf.preflight(active)
-        }
-    except seqinf.SequenceInferenceError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @router.get("/{name}/steps")
 def model_steps(name: str):
     """Get step definitions for a specific trained model."""
@@ -56,20 +40,9 @@ def model_steps(name: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/{name}/preflight")
-def preflight_model(name: str):
-    """Check if model weights and spec files exist and are valid."""
-    try:
-        return seqinf.preflight(name)
-    except seqinf.SequenceInferenceError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @router.post("/select")
 def select_model(req: SelectModelRequest):
-    """Set the active workspace model and load it into the inference engine when idle."""
+    """Set the active workspace model and load it when idle."""
     requested = (req.model_name or req.name or "").strip()
     if not requested:
         raise HTTPException(status_code=400, detail="model_name is required")
@@ -81,11 +54,11 @@ def select_model(req: SelectModelRequest):
             problems = ", ".join(pre.get("problems") or ["invalid model files"])
             raise HTTPException(status_code=400, detail=f"Model '{resolved}' cannot be loaded: {problems}")
 
-        eng = seqinf.get_engine()
-        if eng.active_session_id is not None:
+        active_sid = seqinf.active_session_id()
+        if active_sid is not None:
             raise HTTPException(
                 status_code=409,
-                detail=f"Cannot switch model while inspection '{eng.active_session_id}' is running",
+                detail=f"Cannot switch model while inspection '{active_sid}' is running",
             )
 
         trained_dir = Path(env["home"]) / "trained"
@@ -94,7 +67,7 @@ def select_model(req: SelectModelRequest):
 
         loaded = False
         if app_state.get_mode() != "TRAINING":
-            eng.load(resolved)
+            seqinf.load(resolved)
             loaded = True
 
         return {
@@ -102,7 +75,6 @@ def select_model(req: SelectModelRequest):
             "model": resolved,
             "loaded": loaded,
             "steps": seqinf.model_steps(resolved),
-            "preflight": pre,
         }
     except HTTPException:
         raise
@@ -145,15 +117,15 @@ def delete_model(name: str):
         if app_state.get_mode() == "TRAINING":
             raise HTTPException(status_code=409, detail="Cannot delete a model while training is in progress")
 
-        eng = seqinf.get_engine()
-        if eng.active_session_id is not None:
+        active_sid = seqinf.active_session_id()
+        if active_sid is not None:
             raise HTTPException(
                 status_code=409,
-                detail=f"Cannot delete model while inspection '{eng.active_session_id}' is running",
+                detail=f"Cannot delete model while inspection '{active_sid}' is running",
             )
 
-        if eng.loaded and eng.model_name == target:
-            eng.close()
+        if seqinf.is_loaded() and seqinf.active_model_name() == target:
+            seqinf.unload()
             gc.collect()
 
         shutil.rmtree(ws_model_dir)
@@ -165,16 +137,19 @@ def delete_model(name: str):
                 continue
             if child.name.lower() in {"trained", "weights", "outputs", "specs"}:
                 continue
-            res_file = child / "result.json"
             belongs_to_target = False
-            if res_file.is_file():
-                try:
-                    meta = json.loads(res_file.read_text(encoding="utf-8", errors="ignore"))
-                    if meta.get("model_name") == target:
-                        belongs_to_target = True
-                except Exception:
-                    pass
-            elif child.name == target or (safe_name and child.name == safe_name and (child / "sop_prompt.txt").is_file()):
+            for res_file in (child / "result.json", child / "sequence_model" / "result.json"):
+                if res_file.is_file():
+                    try:
+                        meta = json.loads(res_file.read_text(encoding="utf-8", errors="ignore"))
+                        if meta.get("model_name") == target:
+                            belongs_to_target = True
+                            break
+                    except Exception:
+                        pass
+            if not belongs_to_target and (
+                child.name == target or (safe_name and child.name == safe_name and (child / "sop_prompt.txt").is_file())
+            ):
                 belongs_to_target = True
 
             if belongs_to_target:

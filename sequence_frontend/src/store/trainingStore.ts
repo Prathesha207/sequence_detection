@@ -2,13 +2,13 @@ import { create } from 'zustand';
 import axios from 'axios';
 import { getApiBaseUrl } from '../lib/api';
 import {
-  TrainingJobStatus,
   TrainingStepItem,
   TrainingHyperparams,
   TrainingJobState,
   TrainingRunSummary,
   TrainingVideoMetadata,
-  TrainingDetectorOption,
+  DetectionSetupStatus,
+  TrainingRoi,
 } from '../types/trainingTypes';
 
 export type TrainingViewTab = 'monitor' | 'dataset' | 'history';
@@ -22,12 +22,10 @@ interface TrainingStoreState {
 
   hyperparams: TrainingHyperparams;
   setHyperparams: (params: Partial<TrainingHyperparams>) => void;
+  setRoi: (roi: TrainingRoi | null) => void;
 
   steps: TrainingStepItem[];
   setSteps: (steps: TrainingStepItem[]) => void;
-  addStep: (step: Omit<TrainingStepItem, 'id'>) => void;
-  updateStep: (id: number, patch: Partial<TrainingStepItem>) => void;
-  removeStep: (id: number) => void;
 
   selectedDatasetVideo: string | null;
   selectedDatasetVideoName: string | null;
@@ -44,18 +42,26 @@ interface TrainingStoreState {
   setVideoMetadata: (meta: TrainingVideoMetadata | null) => void;
 
   job: TrainingJobState;
+  detectionSetup: DetectionSetupStatus | null;
   history: TrainingRunSummary[];
-  availableDetectors: TrainingDetectorOption[];
   defaultOutputDir: string;
   savedOutputDir: string;
   workspaceDir: string;
+  saveCameraInference: boolean;
+  saveOfflineInference: boolean;
+  storagePaths: {
+    training_dir?: string;
+    camera_inference_dir?: string;
+    offline_inference_dir?: string;
+    recordings_dir?: string;
+  };
 
   isStarting: boolean;
   isStopping: boolean;
 
-  // Actions
   fetchTrainingConfig: () => Promise<void>;
   saveOutputFolder: (folderPath: string) => Promise<{ ok: boolean; error?: string; workspace_dir?: string }>;
+  saveStoragePrefs: (prefs: { save_camera_inference?: boolean; save_offline_inference?: boolean }) => Promise<boolean>;
   startTraining: () => Promise<boolean>;
   stopTraining: () => Promise<boolean>;
   fetchStatus: () => Promise<void>;
@@ -67,8 +73,8 @@ interface TrainingStoreState {
 const defaultHyperparams: TrainingHyperparams = {
   model_name: '',
   prompt: '',
-  base_detector: '',
   output_dir: '',
+  roi: null,
 };
 
 const initialJobState: TrainingJobState = {
@@ -78,68 +84,172 @@ const initialJobState: TrainingJobState = {
   total_epochs: 0,
   progress_percent: 0,
   train_loss: 0,
-  val_loss: null,
   accuracy: null,
   eta_seconds: 0,
   elapsed_seconds: 0,
   logs: ['[System] Training Studio initialized. Ready to train.'],
-  metrics_history: [],
   steps: [],
   selected_video: null,
   model_name: '',
   created_at: new Date().toISOString(),
 };
 
+async function ensureVideoUploaded(
+  get: () => TrainingStoreState,
+  set: (partial: Partial<TrainingStoreState>) => void
+): Promise<string | null> {
+  const { selectedDatasetVideoPath, selectedDatasetFile } = get();
+  if (selectedDatasetVideoPath) return selectedDatasetVideoPath;
+  if (!selectedDatasetFile) return null;
+  const baseUrl = getApiBaseUrl();
+  const formData = new FormData();
+  formData.append('file', selectedDatasetFile);
+  const upRes = await axios.post(`${baseUrl}/training/upload-video`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
+  if (upRes.data?.video_path) {
+    const resolved = upRes.data.video_path as string;
+    set({ selectedDatasetVideoPath: resolved });
+    return resolved;
+  }
+  return null;
+}
+
+const APP_MODE_KEY = 'sequence_app_mode';
+const TRAINING_TAB_KEY = 'sequence_training_tab';
+const TRAINING_JOB_ID_KEY = 'sequence_training_job_id';
+const TRAINING_FORM_KEY = 'sequence_training_form';
+
+function readSessionValue(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? sessionStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionValue(key: string, value: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (value == null || value === '') {
+      sessionStorage.removeItem(key);
+    } else {
+      sessionStorage.setItem(key, value);
+    }
+  } catch { }
+}
+
+function loadSavedAppMode(): 'inference' | 'training' {
+  const saved = readSessionValue(APP_MODE_KEY);
+  return saved === 'inference' ? 'inference' : 'training';
+}
+
+function loadSavedTrainingTab(): TrainingViewTab {
+  const saved = readSessionValue(TRAINING_TAB_KEY);
+  return saved === 'dataset' || saved === 'history' ? saved : 'monitor';
+}
+
+interface PersistedTrainingForm {
+  hyperparams?: Partial<TrainingHyperparams>;
+  selectedDatasetVideo?: string | null;
+  selectedDatasetVideoName?: string | null;
+  selectedDatasetVideoPath?: string | null;
+  videoMetadata?: TrainingVideoMetadata | null;
+}
+
+function loadSavedTrainingForm(): PersistedTrainingForm {
+  const raw = readSessionValue(TRAINING_FORM_KEY);
+  if (!raw) return {};
+  try {
+    return (JSON.parse(raw) as PersistedTrainingForm) || {};
+  } catch {
+    return {};
+  }
+}
+
+function persistTrainingForm(state: TrainingStoreState): void {
+  // Blob URLs become invalid after Ctrl+R; only keep HTTP/backend URLs across refresh
+  const videoUrl =
+    state.selectedDatasetVideo && !state.selectedDatasetVideo.startsWith('blob:')
+      ? state.selectedDatasetVideo
+      : null;
+  const payload: PersistedTrainingForm = {
+    hyperparams: state.hyperparams,
+    selectedDatasetVideo: videoUrl,
+    selectedDatasetVideoName: videoUrl ? state.selectedDatasetVideoName : null,
+    selectedDatasetVideoPath: videoUrl ? state.selectedDatasetVideoPath : null,
+    videoMetadata: videoUrl ? state.videoMetadata : null,
+  };
+  writeSessionValue(TRAINING_FORM_KEY, JSON.stringify(payload));
+}
+
+const _savedTrainingForm = loadSavedTrainingForm();
+
 export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
-  appMode: 'training',
-  setAppMode: (mode) => set({ appMode: mode }),
+  appMode: loadSavedAppMode(),
+  setAppMode: (mode) => {
+    writeSessionValue(APP_MODE_KEY, mode);
+    set({ appMode: mode });
+  },
 
-  activeTab: 'monitor',
-  setActiveTab: (tab) => set({ activeTab: tab }),
+  activeTab: loadSavedTrainingTab(),
+  setActiveTab: (tab) => {
+    writeSessionValue(TRAINING_TAB_KEY, tab);
+    set({ activeTab: tab });
+  },
 
-  hyperparams: defaultHyperparams,
+  hyperparams: { ...defaultHyperparams, ...(_savedTrainingForm.hyperparams || {}) },
   setHyperparams: (params) =>
-    set((state) => ({ hyperparams: { ...state.hyperparams, ...params } })),
+    set((state) => {
+      const next = { ...state, hyperparams: { ...state.hyperparams, ...params } };
+      persistTrainingForm(next);
+      return { hyperparams: next.hyperparams };
+    }),
+  setRoi: (roi) =>
+    set((state) => {
+      const next = { ...state, hyperparams: { ...state.hyperparams, roi } };
+      persistTrainingForm(next);
+      return { hyperparams: next.hyperparams };
+    }),
 
   steps: [],
   setSteps: (steps) => set({ steps }),
-  addStep: (step) =>
-    set((state) => {
-      const nextId = state.steps.length > 0 ? Math.max(...state.steps.map((s) => s.id)) + 1 : 1;
-      return { steps: [...state.steps, { ...step, id: nextId }] };
-    }),
-  updateStep: (id, patch) =>
-    set((state) => ({
-      steps: state.steps.map((s) => (s.id === id ? { ...s, ...patch } : s)),
-    })),
-  removeStep: (id) =>
-    set((state) => ({
-      steps: state.steps.filter((s) => s.id !== id),
-    })),
 
-  selectedDatasetVideo: null,
-  selectedDatasetVideoName: null,
-  selectedDatasetVideoPath: null,
+  selectedDatasetVideo: _savedTrainingForm.selectedDatasetVideo ?? null,
+  selectedDatasetVideoName: _savedTrainingForm.selectedDatasetVideoName ?? null,
+  selectedDatasetVideoPath: _savedTrainingForm.selectedDatasetVideoPath ?? null,
   selectedDatasetFile: null,
-  videoMetadata: null,
+  videoMetadata: _savedTrainingForm.videoMetadata ?? null,
   lastError: null,
   setSelectedDatasetVideo: (url, name, videoPath = null, fileObj = null) =>
-    set((state) => ({
-      selectedDatasetVideo: url,
-      selectedDatasetVideoName: name,
-      selectedDatasetVideoPath: url ? videoPath : null,
-      selectedDatasetFile: url ? fileObj : null,
-      videoMetadata: url ? state.videoMetadata : null,
-      lastError: null,
-    })),
-  setVideoMetadata: (meta) => set({ videoMetadata: meta }),
+    set((state) => {
+      const patch = {
+        selectedDatasetVideo: url,
+        selectedDatasetVideoName: name,
+        selectedDatasetVideoPath: url ? videoPath : null,
+        selectedDatasetFile: url ? fileObj : null,
+        videoMetadata: url ? state.videoMetadata : null,
+        hyperparams: { ...state.hyperparams, roi: null },
+        lastError: null,
+      };
+      persistTrainingForm({ ...state, ...patch });
+      return patch;
+    }),
+  setVideoMetadata: (meta) =>
+    set((state) => {
+      persistTrainingForm({ ...state, videoMetadata: meta });
+      return { videoMetadata: meta };
+    }),
 
   job: initialJobState,
+  detectionSetup: null,
   history: [],
-  availableDetectors: [],
   defaultOutputDir: '',
   savedOutputDir: '',
   workspaceDir: '',
+  saveCameraInference: true,
+  saveOfflineInference: true,
+  storagePaths: {},
   isStarting: false,
   isStopping: false,
 
@@ -149,11 +259,15 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
       const res = await axios.get(`${baseUrl}/training/config`);
       if (res.data) {
         const saved = res.data.saved_output_dir || '';
+        const setup: DetectionSetupStatus | null = res.data.detection_setup || null;
         set((state) => ({
-          availableDetectors: Array.isArray(res.data.detectors) ? res.data.detectors : [],
           defaultOutputDir: res.data.default_output_dir || '',
           savedOutputDir: saved,
           workspaceDir: res.data.workspace_dir || '',
+          saveCameraInference: typeof res.data.save_camera_inference === 'boolean' ? res.data.save_camera_inference : state.saveCameraInference,
+          saveOfflineInference: typeof res.data.save_offline_inference === 'boolean' ? res.data.save_offline_inference : state.saveOfflineInference,
+          storagePaths: res.data.storage_paths || state.storagePaths,
+          detectionSetup: setup,
           hyperparams: {
             ...state.hyperparams,
             output_dir: state.hyperparams.output_dir || saved,
@@ -161,15 +275,7 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
         }));
       }
     } catch {
-      try {
-        const baseUrl = getApiBaseUrl();
-        const detRes = await axios.get(`${baseUrl}/training/detectors`);
-        if (Array.isArray(detRes.data)) {
-          set({ availableDetectors: detRes.data });
-        }
-      } catch {
-        // Ignore if backend is offline
-      }
+      // Ignore if backend is offline
     }
   },
 
@@ -185,6 +291,7 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
         set((state) => ({
           savedOutputDir: saved,
           workspaceDir: ws,
+          storagePaths: res.data.storage_paths || state.storagePaths,
           hyperparams: {
             ...state.hyperparams,
             output_dir: saved,
@@ -201,7 +308,32 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
     }
   },
 
+  saveStoragePrefs: async (prefs) => {
+    try {
+      const baseUrl = getApiBaseUrl();
+      const res = await axios.post(`${baseUrl}/training/output-folder`, prefs);
+      if (res.data?.ok) {
+        set((state) => ({
+          saveCameraInference:
+            typeof res.data.save_camera_inference === 'boolean'
+              ? res.data.save_camera_inference
+              : (prefs.save_camera_inference ?? state.saveCameraInference),
+          saveOfflineInference:
+            typeof res.data.save_offline_inference === 'boolean'
+              ? res.data.save_offline_inference
+              : (prefs.save_offline_inference ?? state.saveOfflineInference),
+          storagePaths: res.data.storage_paths || state.storagePaths,
+        }));
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  },
+
   resetJob: () => {
+    writeSessionValue(TRAINING_JOB_ID_KEY, null);
     set({ job: initialJobState, steps: [], lastError: null });
     const baseUrl = getApiBaseUrl();
     axios.post(`${baseUrl}/training/reset`).catch(() => {
@@ -210,41 +342,26 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
   },
 
   startTraining: async () => {
-    const {
-      hyperparams,
-      selectedDatasetVideoName,
-      selectedDatasetVideoPath,
-      selectedDatasetFile,
-    } = get();
+    const { hyperparams, selectedDatasetVideoName } = get();
     set({ isStarting: true, lastError: null });
     try {
       const baseUrl = getApiBaseUrl();
-      let resolvedVideoPath = selectedDatasetVideoPath;
+      const resolvedVideoPath = await ensureVideoUploaded(get, set);
 
-      // Upload browser-selected File to backend disk first so train.py --input can read it
-      if (!resolvedVideoPath && selectedDatasetFile) {
-        const formData = new FormData();
-        formData.append('file', selectedDatasetFile);
-        const upRes = await axios.post(`${baseUrl}/training/upload-video`, formData, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        });
-        if (upRes.data?.video_path) {
-          resolvedVideoPath = upRes.data.video_path;
-          set({ selectedDatasetVideoPath: resolvedVideoPath });
-        }
-      }
-
-      const payload = {
+      const payload: Record<string, unknown> = {
         model_name: hyperparams.model_name.trim(),
         prompt: hyperparams.prompt.trim(),
-        base_detector: hyperparams.base_detector,
         output_dir: hyperparams.output_dir.trim(),
         dataset_video_name: selectedDatasetVideoName,
         video_path: resolvedVideoPath,
       };
+      if (hyperparams.roi) {
+        payload.roi = hyperparams.roi;
+      }
 
       const res = await axios.post(`${baseUrl}/training/start`, payload);
       if (res.data && res.data.job) {
+        writeSessionValue(TRAINING_JOB_ID_KEY, res.data.job.job_id || null);
         const usedOut = hyperparams.output_dir.trim();
         set((state) => ({
           job: res.data.job,
@@ -272,15 +389,16 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
 
   stopTraining: async () => {
     const { job } = get();
-    if (!job.job_id) return false;
     set({ isStopping: true });
     try {
       const baseUrl = getApiBaseUrl();
-      const res = await axios.post(`${baseUrl}/training/stop`, { job_id: job.job_id });
-      if (res.data && res.data.job) {
-        set({ job: res.data.job, isStopping: false });
-        return true;
-      }
+      const res = await axios.post(`${baseUrl}/training/stop`, { job_id: job.job_id || '' });
+      const stoppedJob =
+        res.data?.job && typeof res.data.job === 'object' && res.data.job.status
+          ? { ...res.data.job, status: 'stopped' as const, eta_seconds: 0 }
+          : { ...job, status: 'stopped' as const, eta_seconds: 0 };
+      set({ job: stoppedJob, isStopping: false });
+      return true;
     } catch (err) {
       console.error('Failed to stop training:', err);
     } finally {
@@ -290,17 +408,25 @@ export const useTrainingStore = create<TrainingStoreState>((set, get) => ({
   },
 
   fetchStatus: async () => {
-    const { job } = get();
+    const { job, isStopping } = get();
+    if (isStopping) return;
     try {
       const baseUrl = getApiBaseUrl();
-      const url = job.job_id
-        ? `${baseUrl}/training/status?job_id=${encodeURIComponent(job.job_id)}`
+      const targetJobId = job.job_id || readSessionValue(TRAINING_JOB_ID_KEY) || '';
+      const url = targetJobId
+        ? `${baseUrl}/training/status?job_id=${encodeURIComponent(targetJobId)}`
         : `${baseUrl}/training/status`;
       const res = await axios.get(url);
+      const latest = get();
+      if (latest.isStopping || latest.job.status === 'stopped') return;
       if (res.data && res.data.job) {
+        const fetchedJob = res.data.job;
+        if (fetchedJob.job_id) {
+          writeSessionValue(TRAINING_JOB_ID_KEY, fetchedJob.job_id);
+        }
         set((state) => ({
-          job: res.data.job,
-          steps: Array.isArray(res.data.job.steps) ? res.data.job.steps : state.steps,
+          job: fetchedJob,
+          steps: Array.isArray(fetchedJob.steps) ? fetchedJob.steps : state.steps,
         }));
       }
     } catch {

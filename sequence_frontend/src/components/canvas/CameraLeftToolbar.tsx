@@ -1,14 +1,16 @@
 import React from 'react';
-import { Video, Disc, Square, Loader2, Power } from 'lucide-react';
+import { Video, Disc, Square, Loader2, Power, Play } from 'lucide-react';
 
 interface CameraLeftToolbarProps {
   isStreaming: boolean;
   isRecording?: boolean;
   isSavingRecording?: boolean;
   recordingDuration?: number;
+  isStartingInference?: boolean;
   onStartStream?: () => void;
   onStopStream?: () => void;
   onToggleRecording?: () => void;
+  onStartInference?: () => void;
   recordTooltip?: string;
 }
 
@@ -23,9 +25,11 @@ export const CameraLeftToolbar: React.FC<CameraLeftToolbarProps> = ({
   isRecording = false,
   isSavingRecording = false,
   recordingDuration = 0,
+  isStartingInference = false,
   onStartStream,
   onStopStream,
   onToggleRecording,
+  onStartInference,
   recordTooltip = 'Record Video',
 }) => {
   return (
@@ -78,6 +82,34 @@ export const CameraLeftToolbar: React.FC<CameraLeftToolbarProps> = ({
             <Square className="w-3.5 h-3.5 fill-current" />
           ) : (
             <Disc className="w-4 h-4 stroke-[2]" />
+          )}
+        </button>
+      )}
+
+      {/* Start Inference (Inference page only; omitted in Training) */}
+      {onStartInference && (
+        <button
+          type="button"
+          disabled={!isStreaming || isRecording || isSavingRecording || isStartingInference}
+          onClick={onStartInference}
+          title={
+            isStartingInference
+              ? 'Starting Inference...'
+              : isRecording
+                ? 'Stop recording before starting inference'
+                : 'Start Inference'
+          }
+          aria-label="Start Inference"
+          className={`w-9 h-9 rounded-lg flex items-center justify-center border transition-all ${
+            !isStreaming || isRecording || isSavingRecording || isStartingInference
+              ? 'bg-[var(--bg-card-subtle)] text-[var(--text-muted)] border-[var(--border-color)] cursor-not-allowed opacity-50'
+              : 'bg-[var(--accent-pond-subtle)] text-[var(--accent-main)] border-[var(--accent-main)]/35 hover:bg-[var(--btn-primary-bg)] hover:text-[var(--btn-primary-text)] hover:border-[var(--btn-primary-bg)] cursor-pointer active:scale-95'
+          }`}
+        >
+          {isStartingInference ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <Play className="w-4 h-4 fill-current" />
           )}
         </button>
       )}

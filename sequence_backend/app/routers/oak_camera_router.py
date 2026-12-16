@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import depthai as dai
 from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect, HTTPException, Body
+from starlette.websockets import WebSocketState
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -506,6 +507,8 @@ class InferenceStartBody(BaseModel):
     folderPath: Optional[str] = None  # absolute path to a folder of videos
     videoId: Optional[str] = None     # legacy field — treated as videoPath if videoPath is absent
     model_name: Optional[str] = None  # SOP model for camera sequence verification
+    save_results: Optional[bool] = None  # override DB save preference for this run
+    continuous: bool = True           # multi-sequence continuous live inspection (sop_sequence 1.0.20)
 
 
 @router.post("/inference/start/{session_id}")
@@ -532,12 +535,15 @@ async def start_inference(session_id: str, body: InferenceStartBody = InferenceS
         loop = asyncio.get_running_loop()
         # Resolve legacy videoId field as videoPath so old frontend builds still work
         resolved_video_path = body.videoPath or body.videoId or None
-        result = oak_camera_service.start_inference(
+        result = await asyncio.to_thread(
+            oak_camera_service.start_inference,
             session_id, loop,
             offline=body.offline,
             video_path=resolved_video_path,
             folder_path=body.folderPath,
             model_name=body.model_name,
+            save_results=body.save_results,
+            continuous=body.continuous,
         )
         return result
     except HTTPException:
@@ -565,7 +571,7 @@ def stop_inference():
 @router.get("/inference/status/{session_id}")
 async def get_camera_inference_status(session_id: str):
     try:
-        from app.ml.camera_inference_service import get_session_status
+        from app.services.inference.camera_inference_service import get_session_status
         status = get_session_status(session_id)
         if not status:
             return {"status": "idle", "session_id": session_id}
@@ -635,7 +641,8 @@ async def inference_ws(websocket: WebSocket, session_id: str):
         logger.error(f"[INFERENCE WS] Error: {e}", exc_info=True)
     finally:
         logger.info(f"[INFERENCE WS] Closed — session: {session_id}")
-        try:
-            await websocket.close()
-        except RuntimeError:
-            pass
+        if websocket.client_state != WebSocketState.DISCONNECTED:
+            try:
+                await websocket.close()
+            except (WebSocketDisconnect, RuntimeError, Exception):
+                pass

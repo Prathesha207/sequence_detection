@@ -90,7 +90,7 @@ if (Test-Path $VenvPython) {
         $check = & $VenvPython -c "
 import sys
 try:
-    import fastapi, uvicorn, cv2, torch, torchvision, yaml, ultralytics, mediapipe, timm, safetensors, huggingface_hub, scipy, PIL
+    import fastapi, uvicorn, cv2, torch, torchvision, yaml, ultralytics, mediapipe, timm, transformers, tokenizers, accelerate, qwen_vl_utils, av, safetensors, huggingface_hub, scipy, sklearn, sam2, PIL
     print('VENV_HEALTHY')
 except Exception:
     sys.exit(1)

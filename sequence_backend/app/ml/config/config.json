@@ -1,9 +1,17 @@
 {
- "detection": {
-  "python": "C:/apps/sop_detection/env_detection/python.exe",
-  "root": "C:/apps/sop_detection/detection_code",
-  "wevisone_python": "C:/apps/sop_detection/env_wevisone/python.exe",
-  "wedetect_root": "C:/apps/sop_detection/WeDetect",
-  "sam2_checkpoint": "C:/apps/sop_detection/checkpoints/sam2.1_hiera_large.pt"
- }
+  "fps": 30.0,
+  "kind": "TCN",
+  "sam2_weights": "D:/sequence_detection/sequence_backend/app/ml/train_model/sam2.1_hiera_large.pt",
+  "detection": {
+    "python": "",
+    "sam2_folder": "D:/sequence_detection/sequence_backend/app/ml/train_model",
+    "primary": "sam3_follow",
+    "fallback": "",
+    "fps": 5.0,
+    "every": 10,
+    "base_model": "yolov8s",
+    "epochs": 60,
+    "imgsz": 0,
+    "min_test_map50": 0.5
+  }
 }

@@ -23,7 +23,7 @@ export const TrainingCompletedView: React.FC<TrainingCompletedViewProps> = ({
   onNewTraining,
 }) => {
   const displayModelName = job.model_name || fallbackModelName || 'Custom SOP Model';
-  const displayJobId = job.job_id || 'TR-001';
+  const displayJobId = job.job_id || '--';
   const displayDuration = formatElapsedDuration(job.elapsed_seconds);
 
   return (

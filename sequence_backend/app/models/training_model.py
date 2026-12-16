@@ -1,5 +1,5 @@
-from sqlalchemy import Column, Integer, String, Float, Text, DateTime
 from datetime import datetime
+from sqlalchemy import Column, DateTime, Float, Integer, String, Text
 from app.core.database import Base
 
 
@@ -12,10 +12,10 @@ class TrainingSession(Base):
     prompt = Column(Text, default="")
     dataset_video_name = Column(String(255), nullable=True)
     base_detector = Column(String(255), default="")
-    epochs = Column(Integer, default=30)
-    batch_size = Column(Integer, default=16)
-    learning_rate = Column(Float, default=0.001)
-    device = Column(String(64), default="cuda:0")
+    epochs = Column(Integer, default=0)
+    batch_size = Column(Integer, default=0)
+    learning_rate = Column(Float, default=0.0)
+    device = Column(String(64), default="")
     status = Column(String(32), default="idle")
     current_epoch = Column(Integer, default=0)
     progress_percent = Column(Integer, default=0)

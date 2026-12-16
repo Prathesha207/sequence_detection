@@ -92,22 +92,19 @@ def _resolve_active_db_path() -> Optional[Path]:
     return None
 
 
-def get_saved_output_root() -> Optional[Path]:
-    """Return user-selected root output folder saved in SQLite training_settings, if configured."""
+def get_training_setting_value(key: str, default: str = "") -> str:
+    """Read a persisted key from SQLite training_settings without ORM coupling."""
     db_path = _resolve_active_db_path()
     if not db_path:
-        return None
+        return default
     conn = None
     try:
         conn = sqlite3.connect(str(db_path))
         cur = conn.cursor()
-        cur.execute("SELECT value FROM training_settings WHERE key = 'output_root' LIMIT 1")
+        cur.execute("SELECT value FROM training_settings WHERE key = ? LIMIT 1", (key,))
         row = cur.fetchone()
-        if row and row[0] and str(row[0]).strip():
-            p = Path(str(row[0]).strip()).expanduser().resolve()
-            if p.name.lower() in {"sequence_train", "sequence_inference"}:
-                p = p.parent
-            return p
+        if row and row[0] is not None:
+            return str(row[0]).strip()
     except Exception:
         pass
     finally:
@@ -116,7 +113,29 @@ def get_saved_output_root() -> Optional[Path]:
                 conn.close()
             except Exception:
                 pass
-    return None
+    return default
+
+
+def get_bool_setting(key: str, default: bool = True) -> bool:
+    """Read a persisted boolean flag from SQLite training_settings."""
+    raw = get_training_setting_value(key, "")
+    if not raw:
+        return default
+    return raw.lower() in ("1", "true", "yes", "on")
+
+
+def get_saved_output_root() -> Optional[Path]:
+    """Return user-selected root output folder saved in SQLite training_settings, if configured."""
+    raw = get_training_setting_value("output_root", "")
+    if not raw:
+        return None
+    try:
+        p = Path(raw).expanduser().resolve()
+        if p.name.lower() in {"sequence_train", "sequence_inference", "recordings"}:
+            p = p.parent
+        return p
+    except Exception:
+        return None
 
 
 def get_inference_base_dir() -> Path:
@@ -127,11 +146,39 @@ def get_inference_base_dir() -> Path:
     return base
 
 
-def get_ml_output_dir() -> Path:
-    """Return the daily output directory inside sequence_inference for ML inference sessions."""
+def get_camera_inference_base_dir(create: bool = False) -> Path:
+    """Return '<saved_output_root>/sequence_inference/camera'."""
+    saved_root = get_saved_output_root()
+    base = ((saved_root / "sequence_inference") if saved_root else (APP_DIR / "sequence_inference")) / "camera"
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_offline_inference_base_dir(create: bool = True) -> Path:
+    """Return '<saved_output_root>/sequence_inference/offline'."""
+    saved_root = get_saved_output_root()
+    base = ((saved_root / "sequence_inference") if saved_root else (APP_DIR / "sequence_inference")) / "offline"
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_recordings_base_dir(create: bool = True) -> Path:
+    """Return '<saved_output_root>/recordings' if output_root is set, else Desktop/recordings."""
+    saved_root = get_saved_output_root()
+    base = (saved_root / "recordings") if saved_root else (get_desktop_dir() / "recordings")
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_ml_output_dir(create: bool = True) -> Path:
+    """Return daily output directory inside sequence_inference/offline for offline video sessions."""
     today_str = datetime.now().strftime("%Y-%m-%d")
-    out = get_inference_base_dir() / today_str
-    out.mkdir(parents=True, exist_ok=True)
+    out = get_offline_inference_base_dir(create=create) / today_str
+    if create:
+        out.mkdir(parents=True, exist_ok=True)
     return out
 
 

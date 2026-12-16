@@ -5,7 +5,7 @@ import asyncio
 from fastapi import APIRouter, UploadFile, File, BackgroundTasks, Request, Form, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 
-from app.ml.video_inference_service import video_inference_service, ml_inference_service
+from app.services.inference.video_inference_service import video_inference_service, ml_inference_service
 from app.services.realtime_log_service import realtime_log_service
 
 logger = logging.getLogger("video-router")
@@ -106,12 +106,16 @@ async def upload_video(
         except RuntimeError as e:
             return JSONResponse(status_code=409, content={"message": str(e)})
 
-        # Save uploaded video directly into its dedicated session folder under guaranteed writable output directory
-        try:
-            from app.core.app_paths import get_ml_output_dir
-            base_output_dir = str(get_ml_output_dir())
-        except Exception:
-            base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_output")
+        from app.core.app_paths import get_bool_setting
+        save_offline = get_bool_setting("save_offline_inference", True)
+        if save_offline:
+            try:
+                from app.core.app_paths import get_ml_output_dir
+                base_output_dir = str(get_ml_output_dir())
+            except Exception:
+                base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_output")
+        else:
+            base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_tmp")
         session_dir = os.path.join(base_output_dir, session_id)
         os.makedirs(session_dir, exist_ok=True)
         
@@ -121,11 +125,10 @@ async def upload_video(
         if is_camera_rec:
             from datetime import datetime
             today = datetime.now().strftime("%Y-%m-%d")
-            from app.core.app_paths import get_desktop_dir
-            desktop = get_desktop_dir()
-            desktop_rec_dir = desktop / "recordings" / today
-            desktop_rec_dir.mkdir(parents=True, exist_ok=True)
-            raw_save_path = str(desktop_rec_dir / video_name)
+            from app.core.app_paths import get_recordings_base_dir
+            rec_dir = get_recordings_base_dir() / today
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            raw_save_path = str(rec_dir / video_name)
             browser_video_path = raw_save_path
         elif is_direct_local:
             # DIRECT READING: When running in Desktop EXE / Electron, read directly from the user's hard drive!
@@ -352,7 +355,12 @@ async def _ensure_session_exists(session_id: str):
     session_dir = os.path.join(base_output_dir, session_id)
     if not os.path.isdir(session_dir):
         try:
-            search_bases = [get_inference_base_dir(), get_desktop_dir() / "inference_results"]
+            from app.core.app_paths import get_offline_inference_base_dir
+            search_bases = [
+                get_offline_inference_base_dir(create=False),
+                get_inference_base_dir(),
+                get_desktop_dir() / "inference_results",
+            ]
             for archive_base in search_bases:
                 if archive_base.exists():
                     for date_folder in sorted(archive_base.iterdir(), reverse=True):
@@ -498,11 +506,17 @@ async def start_video_inference(
     session_id: str,
     background_tasks: BackgroundTasks,
     model_name: Optional[str] = None,
+    save_results: Optional[bool] = None,
 ):
     try:
         session = await _ensure_session_exists(session_id)
         if not session:
             return JSONResponse(status_code=404, content={"message": "Session not found."})
+        if save_results is not None:
+            session["save_results"] = bool(save_results)
+        elif "save_results" not in session:
+            from app.core.app_paths import get_bool_setting
+            session["save_results"] = get_bool_setting("save_offline_inference", True)
 
         if model_name and model_name.strip():
             from app.ml import sequence_inference as seqinf
@@ -697,8 +711,12 @@ async def get_last_frame(session_id: str):
                         if f.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".webm")):
                             potential_videos.append(os.path.join(session_dir, f))
                 try:
-                    from app.core.app_paths import get_desktop_dir, get_inference_base_dir
-                    for archive_base in (str(get_inference_base_dir()), os.path.join(str(get_desktop_dir()), "inference_results")):
+                    from app.core.app_paths import get_desktop_dir, get_inference_base_dir, get_offline_inference_base_dir
+                    for archive_base in (
+                        str(get_offline_inference_base_dir(create=False)),
+                        str(get_inference_base_dir()),
+                        os.path.join(str(get_desktop_dir()), "inference_results"),
+                    ):
                         if os.path.exists(archive_base):
                             for today in os.listdir(archive_base):
                                 target = os.path.join(archive_base, today, session_id)

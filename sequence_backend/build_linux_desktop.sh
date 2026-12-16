@@ -42,64 +42,54 @@ if [[ -d "$BACKEND_DIR/.venv" && -x "$BACKEND_DIR/.venv/bin/python" ]]; then
   echo "Using verified backend virtual environment ($BACKEND_DIR/.venv)..."
   VENV_DIR="$BACKEND_DIR/.venv"
 else
-  echo "Creating Linux build virtual environment ($VENV_DIR)..."
-  python3 -m venv --system-site-packages "$VENV_DIR"
+  PYTHON_BIN="$(command -v python3.10 || command -v python3)"
+  echo "Creating Linux build virtual environment ($VENV_DIR) using $PYTHON_BIN..."
+  "$PYTHON_BIN" -m venv --system-site-packages "$VENV_DIR"
 fi
 
 source "$VENV_DIR/bin/activate"
 python -m pip install --upgrade pip setuptools wheel
 
-# 1. Install CUDA PyTorch & torchvision FIRST (before requirements.txt)
+# 1. Install PyTorch 2.11.0 + TorchVision 0.26.0 FIRST
+USE_CUDA_BUILD=0
 if [[ "${USE_CUDA:-0}" == "1" || ( "${USE_CUDA:-auto}" == "auto" && -n "$(command -v nvidia-smi 2>/dev/null || true)" ) ]]; then
-  echo "NVIDIA GPU detected/requested; verifying CUDA-enabled PyTorch..."
-  if python -c "import torch, torchvision; x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
-    echo "CUDA PyTorch is already operational: $(python -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0) if torch.cuda.is_available() else "")')"
+  USE_CUDA_BUILD=1
+  echo "NVIDIA GPU detected/requested; verifying CUDA 12.8 PyTorch 2.11.0..."
+  if python -c "import torch, torchvision; assert torch.__version__.startswith('2.11.0'); x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
+    echo "CUDA PyTorch 2.11.0 is already operational: $(python -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0) if torch.cuda.is_available() else "")')"
   elif [[ "$MACHINE_ARCH" == "aarch64" || "$MACHINE_ARCH" == "arm64" ]]; then
     echo "ARM64 detected without vendor CUDA PyTorch; installing standard PyTorch."
     python -m pip install --prefer-binary torch torchvision 2>/dev/null || true
   else
-    TORCH_OK=0
-    if [[ -n "${PYTORCH_CUDA_INDEX:-}" ]]; then
-      echo "Installing CUDA PyTorch from custom index $PYTORCH_CUDA_INDEX..."
-      if python -m pip install --prefer-binary --index-url "$PYTORCH_CUDA_INDEX" torch==2.15.0 torchvision==0.29.2 \
-         || python -m pip install --prefer-binary --index-url "$PYTORCH_CUDA_INDEX" torch torchvision; then
-        TORCH_OK=1
-      fi
-    else
-      for ENTRY in \
-        "https://download.pytorch.org/whl/cu132|torch==2.15.0 torchvision==0.29.2" \
-        "https://download.pytorch.org/whl/cu130|torch torchvision" \
-        "https://download.pytorch.org/whl/cu128|torch torchvision" \
-        "https://download.pytorch.org/whl/cu126|torch torchvision" \
-        "https://download.pytorch.org/whl/cu124|torch torchvision" \
-        "https://download.pytorch.org/whl/cu121|torch torchvision"; do
-        IDX="${ENTRY%%|*}"
-        PKGS="${ENTRY##*|}"
-        echo "Installing CUDA PyTorch ($PKGS) from $IDX..."
-        # shellcheck disable=SC2086
-        if python -m pip install --prefer-binary --index-url "$IDX" $PKGS; then
-          if python -c "import torch; assert torch.cuda.is_available(); x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
-            TORCH_OK=1
-            break
-          fi
-        fi
-      done
-    fi
-    if [[ "$TORCH_OK" -ne 1 ]]; then
-      echo "ERROR: Could not install a working CUDA PyTorch build."
+    TORCH_IDX="${PYTORCH_CUDA_INDEX:-https://download.pytorch.org/whl/cu128}"
+    echo "Installing CUDA PyTorch (torch==2.11.0+cu128, torchvision==0.26.0+cu128) from $TORCH_IDX..."
+    python -m pip install --prefer-binary --index-url "$TORCH_IDX" torch==2.11.0+cu128 torchvision==0.26.0+cu128 \
+      || python -m pip install --prefer-binary --index-url "$TORCH_IDX" torch==2.11.0 torchvision==0.26.0
+    if ! python -c "import torch; assert torch.cuda.is_available(); x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
+      echo "ERROR: Installed PyTorch from $TORCH_IDX, but CUDA kernel verification failed."
       exit 1
     fi
   fi
 else
-  echo "Building with CPU-compatible PyTorch. Set USE_CUDA=1 to force CUDA."
-  python -m pip install --prefer-binary torch torchvision
+  echo "Building with CPU PyTorch 2.11.0. Set USE_CUDA=1 to build with CUDA 12.8."
+  python -m pip install --prefer-binary --index-url https://download.pytorch.org/whl/cpu torch==2.11.0 torchvision==0.26.0 \
+    || python -m pip install --prefer-binary torch torchvision
 fi
 
-# 2. Install backend + SOP Sequence ML requirements
-python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
-python -m pip install --prefer-binary --no-deps mediapipe==1.2.3 \
-  || python -m pip install --prefer-binary --no-deps mediapipe==1.2.0 \
-  || python -m pip install --prefer-binary --no-deps mediapipe
+# 2. Install backend + unified ML requirements + SAM2
+if [[ "$USE_CUDA_BUILD" -eq 1 && "$MACHINE_ARCH" != "aarch64" && "$MACHINE_ARCH" != "arm64" ]]; then
+  python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
+else
+  TMP_REQ="$(mktemp)"
+  grep -Ev '^\s*(--extra-index-url|torch==|torchvision==)' "$BACKEND_DIR/requirements.txt" > "$TMP_REQ"
+  python -m pip install --prefer-binary -r "$TMP_REQ"
+  rm -f "$TMP_REQ"
+fi
+
+export SAM2_BUILD_CUDA=0
+python -m pip install --no-build-isolation "git+https://github.com/facebookresearch/sam2.git"
+python -m pip uninstall -y opencv-contrib-python 2>/dev/null || true
+python -m pip install --force-reinstall --no-deps opencv-python==4.13.0.92
 
 # 3. Install bundled sop_sequence wheel
 SOP_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'sop_sequence-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
@@ -110,7 +100,7 @@ cd "$BACKEND_DIR"
 rm -rf "$BACKEND_DIR/build" "$BACKEND_DIR/dist"
 
 DATA_ARGS=()
-for DATA_DIR in "app/ml/config" "app/ml/weights" "app/ml/model" "alembic"; do
+for DATA_DIR in "app/ml/config" "app/ml/weights" "app/ml/model"; do
   if [[ -d "$BACKEND_DIR/$DATA_DIR" ]]; then
     DATA_ARGS+=(--add-data "$BACKEND_DIR/$DATA_DIR:$DATA_DIR")
   fi
@@ -124,8 +114,12 @@ pyinstaller --noconfirm --clean --onedir --name backend "$BACKEND_DIR/run.py" \
   --copy-metadata torchvision \
   --copy-metadata ultralytics \
   --copy-metadata timm \
+  --copy-metadata transformers \
+  --copy-metadata tokenizers \
+  --copy-metadata accelerate \
   --copy-metadata safetensors \
   --copy-metadata huggingface_hub \
+  --copy-metadata scikit-learn \
   --copy-metadata sop-sequence \
   --collect-all app \
   --collect-all fastapi \
@@ -140,10 +134,21 @@ pyinstaller --noconfirm --clean --onedir --name backend "$BACKEND_DIR/run.py" \
   --collect-all av \
   --collect-all mediapipe \
   --collect-all scipy \
+  --collect-all sklearn \
   --collect-all imageio_ffmpeg \
   --collect-all timm \
+  --collect-all transformers \
+  --collect-all tokenizers \
+  --collect-all accelerate \
+  --collect-all qwen_vl_utils \
   --collect-all safetensors \
   --collect-all huggingface_hub \
+  --collect-all sam2 \
+  --collect-all hydra \
+  --collect-all omegaconf \
+  --collect-all iopath \
+  --collect-all supervision \
+  --collect-all pycocotools \
   --collect-all openpyxl \
   --collect-all sop_sequence
 

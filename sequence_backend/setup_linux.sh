@@ -7,7 +7,13 @@ set -euo pipefail
 BACKEND_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FRONTEND_DIR="$(cd "$BACKEND_DIR/../sequence_frontend" && pwd)"
 VENV_DIR="$BACKEND_DIR/.venv"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+if [[ -n "${PYTHON_BIN:-}" ]]; then
+  :
+elif command -v python3.10 >/dev/null 2>&1; then
+  PYTHON_BIN="python3.10"
+else
+  PYTHON_BIN="python3"
+fi
 
 if [[ ! -f "$FRONTEND_DIR/package.json" ]]; then
   echo "sequence_frontend must be beside sequence_backend."
@@ -21,8 +27,8 @@ if [[ "${1:-}" == "--clean" || "${1:-}" == "-c" ]]; then
   pkill -f "$VENV_DIR" 2>/dev/null || true
   pkill -f "uvicorn app.main:app" 2>/dev/null || true
   sleep 0.5
-  echo "[CLEAN] Removing existing .venv and frontend dist..."
-  rm -rf "$VENV_DIR"
+  echo "[CLEAN] Removing existing .venv, legacy venvs, and frontend dist..."
+  rm -rf "$VENV_DIR" "$BACKEND_DIR/.venv-linux-build" "$BACKEND_DIR/.venv-release" "$BACKEND_DIR/venv"
   rm -rf "$FRONTEND_DIR/dist"
 fi
 
@@ -42,9 +48,11 @@ fi
 source "$VENV_DIR/bin/activate"
 python -m pip install --upgrade pip setuptools wheel
 
-# 1. Install CUDA PyTorch & torchvision FIRST (before requirements.txt so PyPI never pulls CPU torch)
+# 1. Install PyTorch 2.11.0 + torchvision 0.26.0 FIRST (CUDA 12.8 when GPU present)
+HAS_NVIDIA=0
 if command -v nvidia-smi >/dev/null 2>&1; then
-  echo "NVIDIA GPU detected; verifying CUDA-enabled PyTorch..."
+  HAS_NVIDIA=1
+  echo "NVIDIA GPU detected; verifying CUDA 12.8 PyTorch 2.11.0..."
   if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
     if python -c "import torch; x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
       echo "ARM64 vendor PyTorch with CUDA is already installed; keeping it."
@@ -53,56 +61,42 @@ if command -v nvidia-smi >/dev/null 2>&1; then
       python -m pip install --prefer-binary torch torchvision
     fi
   else
-    if ! python -c "import torch, torchvision; x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
-      TORCH_OK=0
-      if [[ -n "${PYTORCH_CUDA_INDEX:-}" ]]; then
-        echo "Installing CUDA PyTorch from custom index $PYTORCH_CUDA_INDEX..."
-        if python -m pip install --prefer-binary --index-url "$PYTORCH_CUDA_INDEX" torch==2.15.0 torchvision==0.29.2 \
-           || python -m pip install --prefer-binary --index-url "$PYTORCH_CUDA_INDEX" torch torchvision; then
-          TORCH_OK=1
-        fi
-      else
-        # Try SOP Sequence tested CUDA builds first, then fallback to compatible CUDA indices
-        for ENTRY in \
-          "https://download.pytorch.org/whl/cu132|torch==2.15.0 torchvision==0.29.2" \
-          "https://download.pytorch.org/whl/cu130|torch torchvision" \
-          "https://download.pytorch.org/whl/cu128|torch torchvision" \
-          "https://download.pytorch.org/whl/cu126|torch torchvision" \
-          "https://download.pytorch.org/whl/cu124|torch torchvision" \
-          "https://download.pytorch.org/whl/cu121|torch torchvision"; do
-          IDX="${ENTRY%%|*}"
-          PKGS="${ENTRY##*|}"
-          echo "Attempting CUDA PyTorch install ($PKGS) from $IDX..."
-          # shellcheck disable=SC2086
-          if python -m pip install --prefer-binary --index-url "$IDX" $PKGS; then
-            if python -c "import torch; assert torch.cuda.is_available(); x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
-              TORCH_OK=1
-              echo "CUDA kernels verified successfully from $IDX."
-              break
-            fi
-            echo "Installed from $IDX but CUDA kernel check failed; trying next fallback..."
-          fi
-        done
-      fi
-      if [[ "$TORCH_OK" -ne 1 ]]; then
-        echo "ERROR: Could not install a working CUDA PyTorch build."
-        echo "Retry with a specific index: PYTORCH_CUDA_INDEX=https://download.pytorch.org/whl/cu128 ./setup_linux.sh"
+    if ! python -c "import torch, torchvision; assert torch.__version__.startswith('2.11.0'); x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
+      TORCH_IDX="${PYTORCH_CUDA_INDEX:-https://download.pytorch.org/whl/cu128}"
+      echo "Installing CUDA PyTorch (torch==2.11.0+cu128, torchvision==0.26.0+cu128) from $TORCH_IDX..."
+      python -m pip install --prefer-binary --index-url "$TORCH_IDX" torch==2.11.0+cu128 torchvision==0.26.0+cu128 \
+        || python -m pip install --prefer-binary --index-url "$TORCH_IDX" torch==2.11.0 torchvision==0.26.0
+      if ! python -c "import torch; assert torch.cuda.is_available(); x=torch.ones((1,), device='cuda:0'); assert (x+1).item()==2; torch.cuda.synchronize(0)" 2>/dev/null; then
+        echo "ERROR: Installed PyTorch from $TORCH_IDX, but CUDA kernel verification failed."
         exit 1
       fi
     else
-      echo "CUDA kernels ran successfully; GPU inference is available."
+      echo "PyTorch 2.11.0 CUDA kernels verified successfully; GPU is ready."
     fi
   fi
 else
-  echo "No NVIDIA GPU detected; installing CPU PyTorch (note: SOP Sequence inference recommends a CUDA GPU)."
-  python -m pip install --prefer-binary torch torchvision
+  echo "No NVIDIA GPU detected; installing CPU PyTorch 2.11.0 (note: SOP Sequence training/inference recommends a CUDA 12.8 GPU)."
+  python -m pip install --prefer-binary --index-url https://download.pytorch.org/whl/cpu torch==2.11.0 torchvision==0.26.0
 fi
 
-# 2. Install backend + SOP Sequence ML dependencies
-python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
-python -m pip install --prefer-binary --no-deps mediapipe==1.2.3 \
-  || python -m pip install --prefer-binary --no-deps mediapipe==1.2.0 \
-  || python -m pip install --prefer-binary --no-deps mediapipe
+# 2. Install backend + unified ML dependencies + SAM2
+if [[ "$HAS_NVIDIA" -eq 1 && "$(uname -m)" != "aarch64" && "$(uname -m)" != "arm64" ]]; then
+  python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
+else
+  TMP_REQ="$(mktemp)"
+  grep -Ev '^\s*(--extra-index-url|torch==|torchvision==)' "$BACKEND_DIR/requirements.txt" > "$TMP_REQ"
+  python -m pip install --prefer-binary -r "$TMP_REQ"
+  rm -f "$TMP_REQ"
+fi
+
+if ! command -v git >/dev/null 2>&1; then
+  echo "ERROR: git is required to install sam2."
+  exit 1
+fi
+export SAM2_BUILD_CUDA=0
+python -m pip install --no-build-isolation "git+https://github.com/facebookresearch/sam2.git"
+python -m pip uninstall -y opencv-contrib-python 2>/dev/null || true
+python -m pip install --force-reinstall --no-deps opencv-python==4.13.0.92
 
 # 3. Install bundled sop_sequence wheel
 SOP_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'sop_sequence-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
@@ -115,7 +109,7 @@ python -m pip install --no-deps --force-reinstall --no-cache-dir "$SOP_WHEEL"
 
 # 4. Pre-flight smoke test
 python -c "
-import torch, torchvision, timm, safetensors, huggingface_hub, mediapipe, openpyxl, yaml, cv2, importlib.metadata as md
+import torch, torchvision, timm, transformers, tokenizers, accelerate, safetensors, huggingface_hub, qwen_vl_utils, av, mediapipe, openpyxl, yaml, sklearn, sam2, cv2, importlib.metadata as md
 from ultralytics import YOLO
 import sop_sequence
 from sop_sequence import infer, train

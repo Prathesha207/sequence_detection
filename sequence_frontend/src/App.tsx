@@ -122,10 +122,17 @@ export default function App() {
   const [lastCameraFrame, setLastCameraFrame] = useState<string | undefined>(() => (initialSession as any)?.lastCameraFrame);
   const [lastVideoFrame, setLastVideoFrame] = useState<string | undefined>(() => (initialSession as any)?.lastVideoFrame);
 
-  // Restore inference store stats from session on mount, or load initial model steps
+  const activeModel = useInferenceStore(state => state.activeModel);
+
+  // Restore activeModel and inference store stats from session on mount
   useEffect(() => {
+    const savedModel = initialSession?.activeModel;
+    if (savedModel && !useInferenceStore.getState().activeModel) {
+      useInferenceStore.getState().setActiveModel(savedModel);
+      loadModelSteps(savedModel).catch(() => {});
+    }
     const stats = (initialSession as any)?.stats;
-    if (stats && stats.status !== 'idle' && stats.active_model) {
+    if (stats && stats.status !== 'idle' && (stats.model || stats.active_model)) {
       if (initialSession?.sourceType !== 'oak-camera' && initialSession?.sourceType !== 'webcam') {
         useInferenceStore.getState().replaceStats(stats);
       }
@@ -144,12 +151,18 @@ export default function App() {
   const sourceTypeRef = useRef(sourceType);
   sourceTypeRef.current = sourceType;
 
-  // Keep sessionStorage in sync with live inference state & results
+  // Keep sessionStorage in sync with active inference source, running state, and model
   useEffect(() => {
     saveSessionState({
       sourceType,
+      isRunning,
+      activeModel,
     });
-  }, [sourceType]);
+  }, [sourceType, isRunning, activeModel]);
+
+  useEffect(() => {
+    void useTrainingStore.getState().fetchTrainingConfig();
+  }, []);
 
   // Snapshot cache to preserve complete run state across source toggling
   interface SourceStateSnapshot {
@@ -236,7 +249,12 @@ export default function App() {
         await loadModelSteps(activeM);
       }
 
-      const inferenceRes = await cameraService.startLiveInference('live', activeM || undefined);
+      useInferenceStore.getState().clearSequenceHistory();
+      const saveCam = useTrainingStore.getState().saveCameraInference;
+      const inferenceRes = await cameraService.startLiveInference('live', activeM || undefined, {
+        save_results: saveCam,
+        continuous: true,
+      });
       if (inferenceRes?.status === 'error') throw new Error(inferenceRes.message || 'Inference start failed');
 
       camera.setCameraStartingState('waiting_frame');
@@ -317,22 +335,27 @@ export default function App() {
   useEffect(() => {
     if (didAutoResume.current) return;
     didAutoResume.current = true;
-    const saved = loadSessionState();
-    if (!saved) return;
+    // Sync training job status on mount regardless of which view mode is open
+    void useTrainingStore.getState().fetchStatus();
 
-    const st = (saved.sourceType || sourceType) as StreamSourceType;
+    const saved = loadSessionState();
+    const st = ((saved?.sourceType || sourceType) as StreamSourceType);
     const isVideo = st === 'uploaded-video';
     const isCamera = st === 'oak-camera' || st === 'webcam';
-    const savedIsRunning = (saved as any).isRunning;
+    const savedIsRunning = Boolean(saved?.isRunning);
+    const resumeVideoSid = isVideo ? saved?.videoSessionId : saved?.cameraRecordSessionId;
 
-    if (isVideo && saved.videoSessionId) {
-      const sessionId = saved.videoSessionId;
-      fetch(`${getApiBaseUrl()}/video/status/${sessionId}`, { method: 'GET', cache: 'no-store' })
+    if (resumeVideoSid) {
+      fetch(`${getApiBaseUrl()}/video/status/${resumeVideoSid}`, { method: 'GET', cache: 'no-store' })
         .then(async (res) => {
           if (res.status === 404) {
+            if (isVideo) {
+              clearVideoSessionState();
+            } else {
+              saveSessionState({ cameraRecordSessionId: null, cameraRecordUrl: undefined, cameraRecordName: undefined, isRunning: false });
+            }
+            setIsRunning(false);
             if (savedIsRunning) {
-              saveSessionState({} as any);
-              setIsRunning(false);
               addLog('Video session no longer exists on backend — inference stopped.', 'info');
             }
             return;
@@ -342,9 +365,10 @@ export default function App() {
           if (!data) return;
 
           // Sync backend authoritative stats and detections
-          const resolvedModel = data.model || data.status_bar?.model;
+          const resolvedModel = data.model;
           if (resolvedModel && !useInferenceStore.getState().activeModel) {
             useInferenceStore.getState().setActiveModel(resolvedModel);
+            loadModelSteps(resolvedModel).catch(() => {});
           }
           useInferenceStore.getState().setStats(data);
           if (data.fps) setFps(data.fps);
@@ -372,13 +396,11 @@ export default function App() {
             (activeMlStates.has(String(data.status || '')) && !data.final);
 
           if (backendIsRunning) {
-            if (!savedIsRunning) {
-              setIsRunning(true);
-            }
+            setIsRunning(true);
             addLog('🔄 Page refreshed — reconnecting to active video inference session...', 'info');
           } else {
+            setIsRunning(false);
             if (savedIsRunning) {
-              setIsRunning(false);
               addLog('Video inference was already stopped on the backend.', 'info');
             } else if (incomingDetections.length > 0 || frameCount > 0) {
               addLog('🔄 Page refreshed — restored inference stats and detections.', 'info');
@@ -388,9 +410,33 @@ export default function App() {
         .catch(() => {
           // Network error — leave state as restored from sessionStorage
         });
-    } else if (isCamera && savedIsRunning) {
-      addLog('🔄 Page refreshed — reconnecting to live camera inference stream...', 'info');
-      camera.setIsStreaming(true);
+    } else if (isCamera) {
+      fetch(`${getApiBaseUrl()}/oak/health`, { method: 'GET', cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const health = await res.json();
+          const backendStreaming = Boolean(health?.streaming);
+          const backendInferring = Boolean(health?.inference_thread);
+          if (backendStreaming || backendInferring) {
+            camera.setIsStreaming(true);
+            camera.setCameraStartingState('ready');
+          }
+          if (backendInferring) {
+            const m = useInferenceStore.getState().activeModel || saved?.activeModel;
+            if (m) {
+              loadModelSteps(m).catch(() => {});
+            }
+            setIsRunning(true);
+            addLog('🔄 Page refreshed — reconnecting to live camera inference stream...', 'info');
+          } else if (savedIsRunning) {
+            setIsRunning(false);
+          }
+        })
+        .catch(() => {
+          if (savedIsRunning) {
+            camera.setIsStreaming(true);
+          }
+        });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

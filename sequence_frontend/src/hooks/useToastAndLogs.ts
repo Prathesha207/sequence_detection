@@ -13,9 +13,10 @@ export function useToastAndLogs() {
 
   const showToast = useCallback((type: 'error' | 'success' | 'info' | 'warning', message: string) => {
     setToast({ type, message });
+    const dismissMs = type === 'error' ? Math.max(TOAST_AUTO_DISMISS_MS, 8000) : TOAST_AUTO_DISMISS_MS;
     setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
-    }, TOAST_AUTO_DISMISS_MS);
+    }, dismissMs);
   }, []);
 
   // Helper to add log entry

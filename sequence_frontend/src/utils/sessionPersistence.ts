@@ -10,9 +10,14 @@ const KEY = 'sequence_detection_session_state';
 
 export interface PersistedSessionState {
   sourceType: string;
+  isRunning?: boolean;
+  activeModel?: string;
   videoSessionId: string | null;
   customVideoUrl: string | undefined;
   customVideoName: string | undefined;
+  cameraRecordSessionId?: string | null;
+  cameraRecordUrl?: string;
+  cameraRecordName?: string;
   selectedDetectionId?: string | null;
   videoDimensions?: { width: number; height: number } | null;
 }
@@ -49,9 +54,14 @@ export function clearVideoSessionState() {
     if (!existing) return;
     saveSessionState({
       sourceType: existing.sourceType,
+      isRunning: false,
+      activeModel: existing.activeModel,
       videoSessionId: null,
       customVideoUrl: undefined,
       customVideoName: undefined,
+      cameraRecordSessionId: null,
+      cameraRecordUrl: undefined,
+      cameraRecordName: undefined,
       selectedDetectionId: null,
       videoDimensions: null,
     });

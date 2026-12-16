@@ -9,18 +9,14 @@ export interface Detection {
   model?: string;
 }
 
-export interface MLStatusBar {
-  status: string;
-  color?: string;
-  model?: string;
-  steps_done?: number;
-  steps_total?: number;
-  order_done?: number[];
+export interface MLWarning {
+  step?: number;
   text?: string;
+  note?: string;
 }
 
 export type SessionLifecycleStatus =
-  | 'idle' | 'queued' | 'processing' | 'completed' | 'error' | 'stopped';
+  | 'idle' | 'queued' | 'ready' | 'processing' | 'completed' | 'error' | 'stopped';
 export type FrameStatus =
   | 'INSPECTING'
   | 'STEP IN PROGRESS'
@@ -33,35 +29,40 @@ export interface InferenceStats {
   [x: string]: any;
   session_id: string;
   status: SessionLifecycleStatus | FrameStatus | string;
-  state?: string;
+  session_status?: SessionLifecycleStatus | string;
+  ml_status?: FrameStatus | string | null;
   status_color?: string | null;
-  status_bar?: MLStatusBar | null;
   frame: number;
+  frame_index?: number;
   t?: number;
   total_frames: number;
   progress: number;
   fps: number;
-  frame_ms?: number;
-  stage_ms?: Record<string, number>;
+  latency_ms?: { total?: number | null; [stage: string]: number | null | undefined };
 
-  // SOP Sequence fields passed directly from sop_sequence 1.0.7
+  // SOP Sequence fields from sop_sequence 1.0.20 infer.py
   model?: string | null;
+  model_frame?: boolean;
+  frame_size?: [number, number] | number[];
+  source_size?: [number, number] | number[];
   sequence: Array<MLSequenceItem | number>;
   order_done?: number[];
+  in_progress?: number[];
+  warnings?: MLWarning[];
+  events?: any[];
   steps: SOPStep[];
   steps_done?: number;
   steps_total?: number;
-  doing?: number[];
-  taken?: number[];
-  taken_back?: number[];
-  pending?: Record<string, number>;
-  warnings?: Record<string, string>;
-  events?: any[];
   verdict: 'NORMAL' | 'ANOMALY' | 'UNCERTAIN' | null;
   anomalies?: string[];
   seconds?: number;
   final?: boolean;
   error?: string;
+  cycle_state?: 'WAITING' | 'ACTIVE' | 'COMPLETED' | 'ABORTED' | string | null;
+  cycle_reason?: string | null;
+  sequence_index?: number | null;
+  sequence_name?: string | null;
+  saving_enabled?: boolean;
 
   // Video / Canvas telemetry
   detections: Detection[];
@@ -70,8 +71,21 @@ export interface InferenceStats {
   original_filename: string | null;
 }
 
+export interface CompletedSequenceEntry {
+  sequence_index: number;
+  sequence_name: string;
+  verdict: string;
+  cycle_reason?: string;
+  output_dir?: string | null;
+  order_done?: number[];
+  steps_done?: number;
+  steps_total?: number;
+  completed_at: string;
+}
+
 interface InferenceStoreState {
   stats: InferenceStats;
+  sequenceHistory: CompletedSequenceEntry[];
   activeModel: string;
   availableModels: SOPModel[];
   isVideoLoading: boolean;
@@ -87,34 +101,33 @@ interface InferenceStoreState {
   setStats: (newStats: Partial<InferenceStats>) => void;
   replaceStats: (stats: InferenceStats) => void;
   resetStats: () => void;
+  addCompletedSequence: (entry: CompletedSequenceEntry) => void;
+  clearSequenceHistory: () => void;
 }
 
 const initialStats: InferenceStats = {
   session_id: '',
   status: 'idle',
-  state: 'IDLE',
+  session_status: 'idle',
+  ml_status: null,
   status_color: null,
-  status_bar: null,
   frame: 0,
+  frame_index: 0,
   t: 0,
   total_frames: 0,
   progress: 0,
   fps: 0,
-  frame_ms: 0,
-  stage_ms: {},
+  latency_ms: {},
 
   model: '',
   sequence: [],
   order_done: [],
+  in_progress: [],
+  warnings: [],
+  events: [],
   steps: [],
   steps_done: 0,
   steps_total: 0,
-  doing: [],
-  taken: [],
-  taken_back: [],
-  pending: {},
-  warnings: {},
-  events: [],
   verdict: null,
   anomalies: [],
   final: false,
@@ -127,6 +140,7 @@ const initialStats: InferenceStats = {
 
 export const useInferenceStore = create<InferenceStoreState>((set) => ({
   stats: initialStats,
+  sequenceHistory: [],
   activeModel: '',
   availableModels: [],
   isVideoLoading: false,
@@ -147,4 +161,8 @@ export const useInferenceStore = create<InferenceStoreState>((set) => ({
   })),
   replaceStats: (stats) => set({ stats }),
   resetStats: () => set({ stats: initialStats }),
+  addCompletedSequence: (entry) => set((state) => ({
+    sequenceHistory: [entry, ...state.sequenceHistory].slice(0, 50),
+  })),
+  clearSequenceHistory: () => set({ sequenceHistory: [] }),
 }));

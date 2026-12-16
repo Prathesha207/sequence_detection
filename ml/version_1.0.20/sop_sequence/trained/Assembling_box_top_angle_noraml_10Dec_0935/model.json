@@ -1,0 +1,246 @@
+{
+ "name": "Assembling_box_top_angle_noraml_10Dec_0935",
+ "prompt": "1. take the closed box and open it 2. put the mouse into the open box 3. put the instruction card into the open box 4. put the pen marker into the open box 5. then close the box",
+ "spec": {
+  "task": "1",
+  "mode": "sequence",
+  "ordered": true,
+  "steps": [
+   {
+    "id": 1,
+    "action_query": "take the closed box and open it",
+    "part": "closed box",
+    "count": 1,
+    "visible_per_group": 1,
+    "text": "take the closed box and open it",
+    "groups": 0,
+    "timestamp": null
+   },
+   {
+    "id": 2,
+    "action_query": "put the mouse into the open box",
+    "part": "mouse",
+    "count": 1,
+    "visible_per_group": 1,
+    "text": "put the mouse into the open box",
+    "groups": 0,
+    "timestamp": null
+   },
+   {
+    "id": 3,
+    "action_query": "put the instruction card into the open box",
+    "part": "instruction card",
+    "count": 1,
+    "visible_per_group": 1,
+    "text": "put the instruction card into the open box",
+    "groups": 0,
+    "timestamp": null
+   },
+   {
+    "id": 4,
+    "action_query": "put the pen marker into the open box",
+    "part": "pen marker",
+    "count": 1,
+    "visible_per_group": 1,
+    "text": "put the pen marker into the open box",
+    "groups": 0,
+    "timestamp": null
+   },
+   {
+    "id": 5,
+    "action_query": "then close the box",
+    "part": "closed box",
+    "count": 1,
+    "visible_per_group": 1,
+    "text": "then close the box",
+    "groups": 0,
+    "timestamp": null
+   }
+  ],
+  "forbidden": [],
+  "flags": [
+   "missing_step",
+   "wrong_order"
+  ],
+  "qa_checks": [],
+  "anomaly_objects": [],
+  "_raw_prompt": "1. take the closed box and open it 2. put the mouse into the open box 3. put the instruction card into the open box 4. put the pen marker into the open box 5. then close the box",
+  "forbidden_dropped": [],
+  "monitor": null,
+  "qa_dropped": [],
+  "_known_labels": [
+   "closed box",
+   "instruction card",
+   "mouse",
+   "open box",
+   "pen marker"
+  ],
+  "_vlm_steps": [
+   {
+    "id": 1,
+    "action_query": "take the closed box and open it",
+    "part": "closed box",
+    "count": 1,
+    "visible_per_group": 1
+   },
+   {
+    "id": 2,
+    "action_query": "put the mouse into the open box",
+    "part": "mouse",
+    "count": 1,
+    "visible_per_group": 1
+   },
+   {
+    "id": 3,
+    "action_query": "put the instruction card into the open box",
+    "part": "instruction card",
+    "count": 1,
+    "visible_per_group": 1
+   },
+   {
+    "id": 4,
+    "action_query": "put the pen marker into the open box",
+    "part": "pen marker",
+    "count": 1,
+    "visible_per_group": 1
+   },
+   {
+    "id": 5,
+    "action_query": "then close the box",
+    "part": "box",
+    "count": 1,
+    "visible_per_group": 1
+   }
+  ],
+  "_written_by": "rules",
+  "context_objects": [
+   "open box"
+  ]
+ },
+ "trained_on": "Assembling_box_top_angle_noraml.mp4",
+ "trained_on_path": "C:\\Users\\sonar\\Downloads\\Assembling_box_top_angle_noraml.mp4",
+ "trained_at": "2026-12-10 09:37",
+ "detectors": [
+  "box_e2e_detector (detect)"
+ ],
+ "sequence": [
+  {
+   "step": 1,
+   "label": "take the closed box and open it",
+   "part": "closed box",
+   "places": [
+    [
+     "closed box",
+     4.2
+    ]
+   ],
+   "t": 4.2
+  },
+  {
+   "step": 2,
+   "label": "put the mouse into the open box",
+   "part": "mouse",
+   "places": [
+    [
+     "mouse",
+     20.5
+    ]
+   ],
+   "t": 20.5
+  },
+  {
+   "step": 3,
+   "label": "put the instruction card into the open box",
+   "part": "instruction card",
+   "places": [
+    [
+     "instruction card",
+     20.5
+    ]
+   ],
+   "t": 20.5
+  },
+  {
+   "step": 4,
+   "label": "put the pen marker into the open box",
+   "part": "pen marker",
+   "places": [],
+   "t": null
+  },
+  {
+   "step": 5,
+   "label": "then close the box",
+   "part": "closed box",
+   "places": [
+    [
+     "closed box",
+     4.2
+    ]
+   ],
+   "t": 4.2
+  }
+ ],
+ "self_check": "UNRELIABLE",
+ "self_check_why": "then close the box at 4.2s comes before put the instruction card into the open box at 20.5s",
+ "temporal": {
+  "stats": {
+   "iters": 600,
+   "seconds": 51.5,
+   "units": 4,
+   "kind": "tcn",
+   "label_counts": {
+    "NONE": 3608,
+    "PICKUP": 168,
+    "PLACE": 0,
+    "TOOL": 0
+   },
+   "device": "cuda"
+  },
+  "self_checks": [
+   {
+    "video": "Assembling_box_top_angle_noraml.mp4",
+    "status": "ANOMALY"
+   }
+  ],
+  "classes": [
+   "NONE",
+   "PICKUP",
+   "PLACE",
+   "TOOL"
+  ],
+  "features": 13,
+  "kind": "tcn"
+ },
+ "train_videos": [
+  "Assembling_box_top_angle_noraml.mp4"
+ ],
+ "fps": 30.0,
+ "action_self_check": "NORMAL",
+ "action_self_check_steps": {
+  "1": {
+   "status": "COMPLETED",
+   "start": 2.63,
+   "end": 4.16
+  },
+  "2": {
+   "status": "COMPLETED",
+   "start": 8.32,
+   "end": 11.88
+  },
+  "3": {
+   "status": "COMPLETED",
+   "start": 10.72,
+   "end": 15.05
+  },
+  "4": {
+   "status": "COMPLETED",
+   "start": 13.18,
+   "end": 18.67
+  },
+  "5": {
+   "status": "COMPLETED",
+   "start": 25.43,
+   "end": 29.03
+  }
+ }
+}

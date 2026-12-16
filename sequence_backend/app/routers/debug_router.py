@@ -29,22 +29,24 @@ def ml_module_info():
     """
     info = {"import_succeeded": False}
     try:
-        import sop_sequence as ss
-        from app.ml import sequence_inference as seqinf
+        from sop_sequence import __file__ as sop_file, __version__ as sop_version, data_folder as sop_data_folder
+        from sop_sequence.infer import __file__ as infer_file
+        from app.ml import sequence_inference as seqinf, sequence_training as seqtrain
         seqinf.prepare_environment()
-        infer_mod = seqinf.import_infer()
-        file_path = getattr(infer_mod, "__file__", None) or getattr(ss, "__file__", None)
+        file_path = infer_file or sop_file
         info.update({
             "module_name": "sop_sequence",
             "import_succeeded": True,
             "file_path": file_path,
-            "data_folder": str(getattr(ss, "data_folder", "")),
+            "data_folder": str(sop_data_folder),
+            "infer_methods": list(seqinf._REQUIRED_INFER_METHODS),
+            "train_methods": list(seqtrain._REQUIRED_TRAIN_METHODS),
             "is_installed_wheel": bool(
                 file_path and ("site-packages" in file_path or "dist-packages" in file_path)
             ),
             "last_modified": os.path.getmtime(file_path) if file_path and os.path.exists(file_path) else None,
             "sha256_short": _file_hash(file_path) if file_path else None,
-            "version": getattr(ss, "__version__", None),
+            "version": sop_version,
         })
         try:
             info["installed_wheel_version"] = md.version("sop-sequence")

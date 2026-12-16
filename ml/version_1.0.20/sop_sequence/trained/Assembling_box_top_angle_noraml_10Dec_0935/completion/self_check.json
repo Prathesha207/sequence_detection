@@ -1,0 +1,32 @@
+{
+ "1": {
+  "finished_pass": 1.0,
+  "not_finished_rejected": 1.0,
+  "n_finished_test": 8,
+  "n_not_finished": 38
+ },
+ "2": {
+  "finished_pass": 1.0,
+  "not_finished_rejected": null,
+  "n_finished_test": 10,
+  "n_not_finished": 0
+ },
+ "3": {
+  "finished_pass": 1.0,
+  "not_finished_rejected": 0.989,
+  "n_finished_test": 15,
+  "n_not_finished": 92
+ },
+ "4": {
+  "finished_pass": 1.0,
+  "not_finished_rejected": 1.0,
+  "n_finished_test": 15,
+  "n_not_finished": 39
+ },
+ "5": {
+  "finished_pass": 1.0,
+  "not_finished_rejected": null,
+  "n_finished_test": 11,
+  "n_not_finished": 0
+ }
+}

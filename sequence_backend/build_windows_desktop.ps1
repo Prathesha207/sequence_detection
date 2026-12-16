@@ -15,12 +15,24 @@ $ReleaseVenv = if (Test-Path (Join-Path $BackendDir '.venv')) {
 } else {
   Join-Path $BackendDir '.venv-release'
 }
-$PythonCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $PythonCmd) {
-  $PythonCmd = Get-Command py -ErrorAction SilentlyContinue
+$Python = $null
+foreach ($cand in @("$env:LocalAppData\Programs\Python\Python310\python.exe", "C:\Python310\python.exe")) {
+  if (Test-Path $cand) { $Python = $cand; break }
 }
-if (-not $PythonCmd) { throw 'Python was not found in PATH. Please install Python 3.10+ and add it to PATH.' }
-$Python = $PythonCmd.Source
+if (-not $Python) {
+  $pyCmd = Get-Command py -ErrorAction SilentlyContinue
+  if ($pyCmd) {
+    foreach ($mv in @('3.10', '3.11', '3.12')) {
+      $p = & $pyCmd.Source "-$mv" -c "import sys; print(sys.executable)" 2>$null
+      if ($LASTEXITCODE -eq 0 -and $p -and (Test-Path $p.Trim())) { $Python = $p.Trim(); break }
+    }
+  }
+}
+if (-not $Python) {
+  $PythonCmd = Get-Command python -ErrorAction SilentlyContinue
+  if ($PythonCmd) { $Python = $PythonCmd.Source }
+}
+if (-not $Python) { throw 'Python was not found in PATH. Please install Python 3.10 and add it to PATH.' }
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'A 64-bit Windows host is required.' }
 if (-not (Test-Path (Join-Path $FrontendDir 'package.json'))) { throw 'sequence_frontend must be beside sequence_backend.' }
@@ -48,73 +60,61 @@ if ($Acceleration -eq 'auto') {
   $Acceleration = if ($HasNvidia) { 'cuda' } else { 'cpu' }
 }
 
-# 1. Verify / Install PyTorch + TorchVision FIRST (CUDA build matching driver)
+# 1. Verify / Install PyTorch 2.11.0 + TorchVision 0.26.0 FIRST
 $TorchCudaOk = try {
-  & $VenvPython -c "import torch, torchvision, importlib.metadata as md; _=md.version('torchvision'); assert torch.cuda.is_available(); t=torch.ones((1,), device='cuda:0'); assert (t+1).item()==2; torch.cuda.synchronize(0); print('CUDA_OK:' + torch.__version__)" 2>$null
+  & $VenvPython -c "import torch, torchvision, importlib.metadata as md; _=md.version('torchvision'); assert torch.__version__.startswith('2.11.0') and torch.cuda.is_available(); t=torch.ones((1,), device='cuda:0'); assert (t+1).item()==2; torch.cuda.synchronize(0); print('CUDA_OK:' + torch.__version__)" 2>$null
 } catch { $null }
 
 $TorchCpuOk = try {
-  & $VenvPython -c "import torch, torchvision, importlib.metadata as md; _=md.version('torchvision'); print('CPU_OK:' + torch.__version__)" 2>$null
+  & $VenvPython -c "import torch, torchvision, importlib.metadata as md; _=md.version('torchvision'); assert torch.__version__.startswith('2.11.0'); print('CPU_OK:' + torch.__version__)" 2>$null
 } catch { $null }
 
 if ($Acceleration -eq 'cuda') {
   if ($TorchCudaOk -like 'CUDA_OK:*') {
-    Write-Host "Operational CUDA PyTorch already installed: $($TorchCudaOk.Substring(8))"
+    Write-Host "Operational CUDA PyTorch 2.11.0 already installed: $($TorchCudaOk.Substring(8))"
   } else {
-    $TorchInstalled = $false
-    if ($env:PYTORCH_CUDA_INDEX) {
-      & $VenvPython -m pip install --prefer-binary --index-url $env:PYTORCH_CUDA_INDEX torch==2.15.0 torchvision==0.29.2
-      if ($LASTEXITCODE -ne 0) {
-        & $VenvPython -m pip install --prefer-binary --index-url $env:PYTORCH_CUDA_INDEX torch torchvision
-      }
-      if ($LASTEXITCODE -eq 0) { $TorchInstalled = $true }
-    } else {
-      $CudaAttempts = @(
-        @{ Index = 'https://download.pytorch.org/whl/cu132'; Pkgs = @('torch==2.15.0', 'torchvision==0.29.2'); Label = 'cu132 (torch 2.15.0)' },
-        @{ Index = 'https://download.pytorch.org/whl/cu130'; Pkgs = @('torch', 'torchvision'); Label = 'cu130' },
-        @{ Index = 'https://download.pytorch.org/whl/cu128'; Pkgs = @('torch', 'torchvision'); Label = 'cu128' },
-        @{ Index = 'https://download.pytorch.org/whl/cu126'; Pkgs = @('torch', 'torchvision'); Label = 'cu126' },
-        @{ Index = 'https://download.pytorch.org/whl/cu124'; Pkgs = @('torch', 'torchvision'); Label = 'cu124' },
-        @{ Index = 'https://download.pytorch.org/whl/cu121'; Pkgs = @('torch', 'torchvision'); Label = 'cu121' }
-      )
-      foreach ($attempt in $CudaAttempts) {
-        Write-Host "Installing CUDA PyTorch ($($attempt.Label)) from $($attempt.Index)..."
-        & $VenvPython -m pip install --prefer-binary --index-url $attempt.Index @($attempt.Pkgs)
-        if ($LASTEXITCODE -eq 0) {
-          $VerifyCuda = & $VenvPython -c "import torch; assert torch.cuda.is_available(); t=torch.ones((1,), device='cuda:0'); assert (t+1).item()==2; torch.cuda.synchronize(0); print('OK')" 2>$null
-          if ($VerifyCuda -eq 'OK') {
-            $TorchInstalled = $true
-            break
-          }
-        }
-      }
+    $TorchIndex = if ($env:PYTORCH_CUDA_INDEX) { $env:PYTORCH_CUDA_INDEX } else { 'https://download.pytorch.org/whl/cu128' }
+    Write-Host "Installing CUDA PyTorch (torch==2.11.0+cu128, torchvision==0.26.0+cu128) from $TorchIndex..."
+    & $VenvPython -m pip install --prefer-binary --index-url $TorchIndex torch==2.11.0+cu128 torchvision==0.26.0+cu128
+    if ($LASTEXITCODE -ne 0) {
+      & $VenvPython -m pip install --prefer-binary --index-url $TorchIndex torch==2.11.0 torchvision==0.26.0
     }
-    if (-not $TorchInstalled) { throw 'Could not install a working CUDA PyTorch & TorchVision build.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to install CUDA PyTorch 2.11.0+cu128.' }
+    $VerifyCuda = & $VenvPython -c "import torch; assert torch.cuda.is_available(); t=torch.ones((1,), device='cuda:0'); assert (t+1).item()==2; torch.cuda.synchronize(0); print('OK')" 2>$null
+    if ($VerifyCuda -ne 'OK') { throw 'Installed CUDA PyTorch 2.11.0+cu128, but CUDA kernel verification failed.' }
   }
 } elseif ($Acceleration -eq 'cpu') {
   if ($TorchCpuOk -like 'CPU_OK:*' -and $TorchCpuOk -notmatch 'cu') {
-    Write-Host "CPU PyTorch already installed: $($TorchCpuOk.Substring(7))"
+    Write-Host "CPU PyTorch 2.11.0 already installed: $($TorchCpuOk.Substring(7))"
   } else {
-    Write-Host 'Installing CPU-only PyTorch & TorchVision for CPU bundle...'
-    & $VenvPython -m pip install --prefer-binary --index-url https://download.pytorch.org/whl/cpu torch torchvision --upgrade --force-reinstall
-    if ($LASTEXITCODE -ne 0) { throw 'Could not install CPU PyTorch from PyTorch CPU index.' }
+    Write-Host 'Installing CPU-only PyTorch 2.11.0 & TorchVision 0.26.0 for CPU bundle...'
+    & $VenvPython -m pip install --prefer-binary --index-url https://download.pytorch.org/whl/cpu torch==2.11.0 torchvision==0.26.0 --upgrade --force-reinstall
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install CPU PyTorch 2.11.0 from PyTorch CPU index.' }
   }
 }
 
-# 2. Install backend + SOP Sequence ML requirements
+# 2. Install backend + unified ML requirements + SAM2
 $ReqFile = Join-Path $BackendDir 'requirements.txt'
 if (Test-Path $ReqFile) {
-  & $VenvPython -m pip install --prefer-binary -r $ReqFile
+  if ($Acceleration -eq 'cuda') {
+    & $VenvPython -m pip install --prefer-binary -r $ReqFile
+  } else {
+    $FilteredReq = Join-Path $env:TEMP 'sop_build_req_cpu.txt'
+    Get-Content $ReqFile | Where-Object { $_ -notmatch '^\s*(--extra-index-url|torch==|torchvision==)' } | Set-Content -Path $FilteredReq -Encoding UTF8
+    & $VenvPython -m pip install --prefer-binary -r $FilteredReq
+    Remove-Item -LiteralPath $FilteredReq -Force -ErrorAction SilentlyContinue
+  }
   if ($LASTEXITCODE -ne 0) { throw 'Failed to install backend requirements.txt.' }
 }
-& $VenvPython -m pip install --prefer-binary --no-deps mediapipe==1.2.3
-if ($LASTEXITCODE -ne 0) {
-  & $VenvPython -m pip install --prefer-binary --no-deps mediapipe==1.2.0
-  if ($LASTEXITCODE -ne 0) {
-    & $VenvPython -m pip install --prefer-binary --no-deps mediapipe
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to install mediapipe (--no-deps).' }
-  }
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+  throw 'git is required to install sam2.'
 }
+$env:SAM2_BUILD_CUDA = '0'
+& $VenvPython -m pip install --no-build-isolation "git+https://github.com/facebookresearch/sam2.git"
+if ($LASTEXITCODE -ne 0) { throw 'Failed to install sam2.' }
+& $VenvPython -m pip uninstall -y opencv-contrib-python 2>$null | Out-Null
+& $VenvPython -m pip install --force-reinstall --no-deps opencv-python==4.13.0.92
+if ($LASTEXITCODE -ne 0) { throw 'Failed to install opencv-python==4.13.0.92.' }
 
 # 3. Install bundled sop_sequence wheel
 $WhlDir = Join-Path $BackendDir 'app\ml\whl'
@@ -141,7 +141,7 @@ if (-not $SkipPyInstaller -or -not (Test-Path (Join-Path $BackendDir 'dist\backe
     $PyInstallerArgs = @(
       '--noconfirm', '--clean', '--onedir', '--name', 'backend', 'run.py'
     )
-    foreach ($dataFolder in @('app/ml/config', 'app/ml/weights', 'app/ml/model', 'alembic')) {
+    foreach ($dataFolder in @('app/ml/config', 'app/ml/weights', 'app/ml/model')) {
       if (Test-Path (Join-Path $BackendDir $dataFolder)) {
         $PyInstallerArgs += @('--add-data', "$dataFolder;$dataFolder")
       }
@@ -150,15 +150,22 @@ if (-not $SkipPyInstaller -or -not (Test-Path (Join-Path $BackendDir 'dist\backe
       '--copy-metadata', 'torchvision',
       '--copy-metadata', 'ultralytics',
       '--copy-metadata', 'timm',
+      '--copy-metadata', 'transformers',
+      '--copy-metadata', 'tokenizers',
+      '--copy-metadata', 'accelerate',
       '--copy-metadata', 'safetensors',
       '--copy-metadata', 'huggingface_hub',
+      '--copy-metadata', 'scikit-learn',
       '--copy-metadata', 'sop-sequence',
       '--collect-all', 'app', '--collect-all', 'fastapi', '--collect-all', 'starlette', '--collect-all', 'uvicorn',
       '--collect-all', 'sqlalchemy', '--collect-all', 'cv2', '--collect-all', 'torch', '--collect-all', 'torchvision',
       '--collect-all', 'ultralytics', '--collect-all', 'depthai',
       '--collect-all', 'av', '--collect-all', 'mediapipe',
-      '--collect-all', 'scipy', '--collect-all', 'imageio_ffmpeg',
-      '--collect-all', 'timm', '--collect-all', 'safetensors', '--collect-all', 'huggingface_hub',
+      '--collect-all', 'scipy', '--collect-all', 'sklearn', '--collect-all', 'imageio_ffmpeg',
+      '--collect-all', 'timm', '--collect-all', 'transformers', '--collect-all', 'tokenizers', '--collect-all', 'accelerate',
+      '--collect-all', 'qwen_vl_utils', '--collect-all', 'safetensors', '--collect-all', 'huggingface_hub',
+      '--collect-all', 'sam2', '--collect-all', 'hydra', '--collect-all', 'omegaconf', '--collect-all', 'iopath',
+      '--collect-all', 'supervision', '--collect-all', 'pycocotools',
       '--collect-all', 'openpyxl', '--collect-all', 'sop_sequence'
     )
     & $VenvPython -m PyInstaller @PyInstallerArgs

@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import type { StreamSourceType, LogEntry, DetectionBox } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
+import { useTrainingStore } from '../store/trainingStore';
 import { loadModelSteps } from '../utils/modelService';
 import { mapDetections, resetBBoxCache } from '../utils/mlDataMapper';
 import { DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT } from '../utils/constants';
@@ -72,10 +73,54 @@ export function useInferenceLoop({
           try {
             const data = JSON.parse(event.data);
             if (!isMounted) return;
-            const resolvedModel = data.model || data.status_bar?.model;
+            const resolvedModel = data.model;
             if (resolvedModel && !useInferenceStore.getState().activeModel) {
               useInferenceStore.getState().setActiveModel(resolvedModel);
             }
+
+            if (data.sequence_completed) {
+              const seqName = String(data.sequence_name || `sequence_${String(data.sequence_index || 1).padStart(3, '0')}`);
+              const seqVerdict = String(data.verdict || data.cycle_state || 'COMPLETED').toUpperCase();
+              const orderDone = Array.isArray(data.order_done)
+                ? data.order_done.map(Number)
+                : Array.isArray(data.sequence)
+                  ? data.sequence.map((x: any) => (typeof x === 'number' ? x : Number(x?.step))).filter((n: number) => Number.isFinite(n))
+                  : [];
+              useInferenceStore.getState().addCompletedSequence({
+                sequence_index: Number(data.sequence_index || 1),
+                sequence_name: seqName,
+                verdict: seqVerdict,
+                cycle_reason: data.cycle_reason || undefined,
+                output_dir: data.output_dir || null,
+                order_done: orderDone,
+                steps_done: orderDone.length,
+                steps_total: Array.isArray(data.steps) ? data.steps.length : undefined,
+                completed_at: new Date().toLocaleTimeString(),
+              });
+              setDetections([]);
+              resetBBoxCache();
+              useInferenceStore.getState().setStats({
+                sequence: [],
+                order_done: [],
+                in_progress: [],
+                warnings: [],
+                steps_done: 0,
+                verdict: null,
+                final: false,
+                ml_status: 'INSPECTING',
+                cycle_state: 'WAITING',
+                cycle_reason: data.cycle_reason || null,
+              });
+              const toastKind = seqVerdict === 'ANOMALY' ? 'error' : seqVerdict === 'ABORTED' ? 'info' : 'success';
+              const savedNote = data.output_dir ? ` • Saved to ${seqName}` : '';
+              showToast(toastKind, `${seqName}: ${seqVerdict}${savedNote}`);
+              addLog(
+                `${seqName} finished (${seqVerdict})${data.output_dir ? ` -> ${data.output_dir}` : ' (not saved)'}`,
+                seqVerdict === 'ANOMALY' ? 'error' : seqVerdict === 'ABORTED' ? 'info' : 'success'
+              );
+              return;
+            }
+
             useInferenceStore.getState().setStats(data);
 
             const frameImage = data.frame_image || (typeof data.frame === 'string' ? data.frame : undefined);
@@ -173,7 +218,7 @@ export function useInferenceLoop({
         const data = await res.json();
         if (!isMounted) return;
 
-        const resolvedModel = data.model || data.status_bar?.model;
+        const resolvedModel = data.model;
         if (resolvedModel && !useInferenceStore.getState().activeModel) {
           useInferenceStore.getState().setActiveModel(resolvedModel);
         }
@@ -334,7 +379,7 @@ export function useInferenceLoop({
 
     const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
     if (isCameraMode && !cameraRecordSessionId && !videoSessionId) {
-      cameraService.stopLiveInference().catch(() => { });
+      await cameraService.stopLiveInference().catch(() => { });
     }
 
     showToast('info', 'Inference stopped • Ready for new inference');
@@ -450,7 +495,9 @@ export function useInferenceLoop({
       if (activeM) {
         loadModelSteps(activeM).catch(() => {});
       }
-      cameraService.startLiveInference('live', activeM || undefined)
+      useInferenceStore.getState().clearSequenceHistory();
+      const saveCam = useTrainingStore.getState().saveCameraInference;
+      cameraService.startLiveInference('live', activeM || undefined, { save_results: saveCam, continuous: true })
         .then((result: any) => {
           setIsStarting(false);
           if (result?.status === 'error') throw new Error(result.message || 'Inference start failed');

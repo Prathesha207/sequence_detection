@@ -79,7 +79,7 @@ export const ModelChooserModal: React.FC<ModelChooserModalProps> = ({
       }}
     >
       <div className="w-full max-w-[420px] rounded-xl bg-[var(--bg-card)] border border-[var(--border-color)] shadow-2xl p-4 text-[var(--text-primary)] animate-in fade-in zoom-in-95 duration-150">
-        
+
         {/* Compact Header */}
         <div className="flex items-center justify-between pb-2 border-b border-[var(--border-color)]">
           <div className="flex items-center gap-2">
@@ -116,18 +116,16 @@ export const ModelChooserModal: React.FC<ModelChooserModalProps> = ({
                   key={m.name}
                   onClick={() => setSelected(m.name)}
                   onDoubleClick={() => handleConfirm(m.name)}
-                  className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border cursor-pointer transition-all select-none ${
-                    isChosen
-                      ? 'border-[var(--accent-main)] bg-[var(--accent-main)]/10 shadow-xs'
-                      : 'border-[var(--border-color)] bg-[var(--bg-card-subtle)] hover:border-[var(--accent-main)]/50'
-                  }`}
+                  className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border cursor-pointer transition-all select-none ${isChosen
+                    ? 'border-[var(--accent-main)] bg-[var(--accent-main)]/10 shadow-xs'
+                    : 'border-[var(--border-color)] bg-[var(--bg-card-subtle)] hover:border-[var(--accent-main)]/50'
+                    }`}
                 >
                   <div
-                    className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-all ${
-                      isChosen
-                        ? 'border-[var(--accent-main)] bg-[var(--accent-main)] text-white'
-                        : 'border-slate-300 dark:border-slate-600 bg-[var(--bg-card)]'
-                    }`}
+                    className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-all ${isChosen
+                      ? 'border-[var(--accent-main)] bg-[var(--accent-main)] text-white'
+                      : 'border-slate-300 dark:border-slate-600 bg-[var(--bg-card)]'
+                      }`}
                   >
                     {isChosen && <Check className="w-2.5 h-2.5 stroke-[3]" />}
                   </div>

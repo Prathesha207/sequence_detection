@@ -56,9 +56,8 @@ export function useAnomalyStatus({
       };
     }
 
-    const statusBar = backendStats.status_bar;
-    const mlStatus = String(statusBar?.status || backendStats.state || backendStats.status || '');
-    const statusColor = (statusBar?.color || backendStats.status_color) ? String(statusBar?.color || backendStats.status_color) : undefined;
+    const mlStatus = String(backendStats.ml_status || backendStats.status || '');
+    const statusColor = backendStats.status_color ? String(backendStats.status_color) : undefined;
     const isAnomaly =
       mlStatus === 'OUT OF ORDER' ||
       mlStatus === 'ANOMALY' ||
@@ -69,13 +68,14 @@ export function useAnomalyStatus({
     const activeItem =
       mlSeq.find((s: any) => typeof s === 'object' && (s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning'))
       || rawSteps.find((s: any) => s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning' || s.status === 'doing' || s.status === 'confirming');
-    const doing = activeItem ? Number(activeItem.step ?? activeItem.id) : null;
+    const inProgStep = Array.isArray(backendStats.in_progress) && backendStats.in_progress.length > 0 ? Number(backendStats.in_progress[0]) : null;
+    const doing = activeItem ? Number(activeItem.step ?? activeItem.id) : inProgStep;
     const doingLabel = activeItem?.label ? String(activeItem.label) : undefined;
     const anomalyDetails = Array.isArray(backendStats.anomalies) && backendStats.anomalies.length > 0
       ? backendStats.anomalies.join(' • ')
       : '';
     const hasWarnings = Boolean(
-      (backendStats.warnings && Object.keys(backendStats.warnings).length > 0) ||
+      (Array.isArray(backendStats.warnings) && backendStats.warnings.length > 0) ||
       mlSeq.some((s: any) => typeof s === 'object' && s.kind === 'warning')
     );
 
@@ -87,7 +87,7 @@ export function useAnomalyStatus({
       statusColor,
       subMessage: isAnomaly
         ? (anomalyDetails || mlStatus)
-        : doingLabel || statusBar?.text || mlStatus,
+        : doingLabel || mlStatus,
       doingStep: doing,
       doingLabel,
       verdict,

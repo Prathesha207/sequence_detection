@@ -31,7 +31,7 @@ import logging
 from fractions import Fraction
 from datetime import datetime
 from typing import Any
-from app.core.app_paths import get_desktop_dir
+from app.core.app_paths import get_recordings_base_dir
 
 logger = logging.getLogger("recording-service")
 
@@ -85,8 +85,7 @@ class RecordingSession:
     ):
         now = datetime.now()
         if not root_path:
-            desktop = get_desktop_dir()
-            root_path = str(desktop / "recordings")
+            root_path = _get_default_recording_path()
         folder = os.path.join(root_path, now.strftime("%Y-%m-%d"))
         os.makedirs(folder, exist_ok=True)
 
@@ -460,8 +459,7 @@ class RecordingSession:
 
 
 def _get_default_recording_path() -> str:
-    desktop = get_desktop_dir()
-    return str(desktop / "recordings")
+    return str(get_recordings_base_dir())
 
 
 def _resolve_recording_path(root_path: str | None = None) -> str:

@@ -1,23 +1,26 @@
 import { DetectionBox, SOPStep } from '../types';
 
-export const resetBBoxCache = () => {
-  // No-op: ML 1.0.7 outputs frame-accurate detections directly.
-};
+export const resetBBoxCache = () => {};
 
 /**
- * Normalizes sop_sequence 1.0.7 detections into 0-100% canvas overlay coordinates.
+ * Normalizes sop_sequence 1.0.14 detections (box_original in source pixels) into 0-100% canvas coordinates.
  */
 export const mapDetections = (data: any, vw: number, vh: number): DetectionBox[] => {
   if (!data || !Array.isArray(data.detections)) {
     return [];
   }
 
-  const width = vw > 0 ? vw : 1280;
-  const height = vh > 0 ? vh : 720;
+  const srcW = Array.isArray(data.source_size) ? Number(data.source_size[0]) : 0;
+  const srcH = Array.isArray(data.source_size) ? Number(data.source_size[1]) : 0;
+  const width = srcW > 0 ? srcW : vw > 0 ? vw : 1280;
+  const height = srcH > 0 ? srcH : vh > 0 ? vh : 720;
   const boxes: DetectionBox[] = [];
 
   data.detections.forEach((d: any, idx: number) => {
-    const rawBox = d.box || d.bbox;
+    const rawBox =
+      Array.isArray(d.box_original) && d.box_original.length === 4
+        ? d.box_original
+        : d.box || d.bbox;
     if (!Array.isArray(rawBox) || rawBox.length !== 4) return;
 
     const [x1, y1, x2, y2] = rawBox;
@@ -47,7 +50,7 @@ export const mapDetections = (data: any, vw: number, vh: number): DetectionBox[]
 };
 
 /**
- * Maps ML 1.0.7 step status/kind verbatim without legacy status aliases.
+ * Maps sop_sequence 1.0.14 step status/kind verbatim.
  */
 export const mapBackendResultToSOPSteps = (data: any): {
   steps: SOPStep[];
@@ -83,8 +86,9 @@ export const mapBackendResultToSOPSteps = (data: any): {
   const activeItem = mlSeq.find(
     (s: any) => typeof s === 'object' && (s.kind === 'doing' || s.kind === 'taken' || s.kind === 'confirming' || s.kind === 'warning')
   );
-  const doing: number | null = activeItem ? Number(activeItem.step) : null;
-  const mlStatus = String(data.status_bar?.status || data.state || data.status || '');
+  const inProg = Array.isArray(data.in_progress) && data.in_progress.length > 0 ? Number(data.in_progress[0]) : null;
+  const doing: number | null = activeItem ? Number(activeItem.step) : inProg;
+  const mlStatus = String(data.ml_status || data.status || '');
   const isAnomaly = mlStatus === 'OUT OF ORDER' || data.verdict === 'ANOMALY';
   const verdict =
     data.verdict === 'NORMAL' || data.verdict === 'ANOMALY' || data.verdict === 'UNCERTAIN'

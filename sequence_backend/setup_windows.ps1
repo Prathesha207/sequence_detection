@@ -5,8 +5,8 @@ param(
 
 # ==============================================================================
 # Sequence Detection - Windows Environment Setup Script
-# Configures Python virtual environment, CUDA PyTorch/TorchVision,
-# SOP Sequence (sop_sequence 1.0.9) dependencies & wheel, and frontend packages.
+# Configures single unified Python 3.10 .venv, CUDA 12.8 PyTorch,
+# unified ML training + inference dependencies, SAM2, and frontend.
 # ==============================================================================
 $ErrorActionPreference = 'Continue'
 
@@ -34,7 +34,31 @@ Write-Host ""
 Write-Host "[1/7] Validating Python installation..." -ForegroundColor Yellow
 
 function Find-ValidPython {
-    $candidates = @('python', 'py', 'python3')
+    # Prefer Python 3.10 first (target for unified torch 2.11.0+cu128 & ML pins)
+    $preferredPaths = @(
+        "$env:LocalAppData\Programs\Python\Python310\python.exe",
+        "C:\Python310\python.exe"
+    )
+    foreach ($p in $preferredPaths) {
+        if (Test-Path $p) {
+            $verOut = & $p -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $verOut -match '^3\.10$') {
+                return $p
+            }
+        }
+    }
+
+    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+    if ($pyLauncher) {
+        foreach ($minorVer in @('3.10', '3.11', '3.12')) {
+            $exeOut = & $pyLauncher.Source "-$minorVer" -c "import sys; print(sys.executable)" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $exeOut -and (Test-Path $exeOut.Trim())) {
+                return $exeOut.Trim()
+            }
+        }
+    }
+
+    $candidates = @('python3.10', 'python', 'python3')
     foreach ($cmdName in $candidates) {
         $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
         if ($cmd) {
@@ -42,7 +66,7 @@ function Find-ValidPython {
             if ($LASTEXITCODE -eq 0 -and $verOut -match '^(\d+)\.(\d+)') {
                 $major = [int]$matches[1]
                 $minor = [int]$matches[2]
-                if ($major -eq 3 -and $minor -ge 10) {
+                if ($major -eq 3 -and $minor -ge 10 -and $minor -le 12) {
                     return $cmd.Source
                 }
             }
@@ -50,16 +74,12 @@ function Find-ValidPython {
     }
 
     $defaultPaths = @(
-        "$env:LocalAppData\Programs\Python\Python314\python.exe",
-        "$env:LocalAppData\Programs\Python\Python313\python.exe",
-        "$env:LocalAppData\Programs\Python\Python312\python.exe",
-        "$env:LocalAppData\Programs\Python\Python311\python.exe",
         "$env:LocalAppData\Programs\Python\Python310\python.exe",
-        "C:\Python314\python.exe",
-        "C:\Python313\python.exe",
-        "C:\Python312\python.exe",
+        "$env:LocalAppData\Programs\Python\Python311\python.exe",
+        "$env:LocalAppData\Programs\Python\Python312\python.exe",
+        "C:\Python310\python.exe",
         "C:\Python311\python.exe",
-        "C:\Python310\python.exe"
+        "C:\Python312\python.exe"
     )
     foreach ($p in $defaultPaths) {
         if (Test-Path $p) {
@@ -67,7 +87,7 @@ function Find-ValidPython {
             if ($LASTEXITCODE -eq 0 -and $verOut -match '^(\d+)\.(\d+)') {
                 $major = [int]$matches[1]
                 $minor = [int]$matches[2]
-                if ($major -eq 3 -and $minor -ge 10) {
+                if ($major -eq 3 -and $minor -ge 10 -and $minor -le 12) {
                     return $p
                 }
             }
@@ -78,14 +98,18 @@ function Find-ValidPython {
 
 $Python = Find-ValidPython
 if (-not $Python) {
-    Write-Host "[ERROR] Python 3.10+ was not found on your system." -ForegroundColor Red
-    Write-Host "Please download and install Python 3.10+ from https://www.python.org/downloads/" -ForegroundColor Red
+    Write-Host "[ERROR] Python 3.10 (3.10-3.12) was not found on your system." -ForegroundColor Red
+    Write-Host "Please download and install Python 3.10 from https://www.python.org/downloads/" -ForegroundColor Red
     Write-Host "Be sure to check 'Add Python to PATH' during installation." -ForegroundColor Red
     throw "Python 3.10+ not found."
 }
 
 $PyVersion = & $Python --version 2>&1
-Write-Host "[OK] Using Python: $PyVersion ($Python)" -ForegroundColor Green
+if ($PyVersion -notmatch '3\.10\.') {
+    Write-Host "[WARN] Using $PyVersion ($Python). Python 3.10 is strongly recommended for the unified ML pins." -ForegroundColor Yellow
+} else {
+    Write-Host "[OK] Using Python: $PyVersion ($Python)" -ForegroundColor Green
+}
 
 # ------------------------------------------------------------------------------
 # 2. Locate and Validate Node.js / npm
@@ -180,6 +204,13 @@ if ($Clean) {
             throw "Failed to remove locked .venv directory."
         }
     }
+    foreach ($oldVenvName in @('.venv-release', '.venv-linux-build', 'venv', 'env')) {
+        $oldVenvPath = Join-Path $BackendDir $oldVenvName
+        if (Test-Path $oldVenvPath) {
+            Write-Host "[CLEAN] Removing legacy environment $oldVenvPath..." -ForegroundColor Yellow
+            Remove-Item -LiteralPath $oldVenvPath -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
     $FrontendDist = Join-Path $FrontendDir 'dist'
     if (Test-Path $FrontendDist) {
         Write-Host "[CLEAN] Removing existing frontend build artifacts at $FrontendDist..." -ForegroundColor Yellow
@@ -260,15 +291,16 @@ $TorchCheck = try {
     & $VenvPython -c "
 try:
     import torch
+    ver = torch.__version__
     if torch.cuda.is_available() and torch.cuda.device_count() > 0:
         torch.cuda.init()
         t = torch.zeros((1, 1), device='cuda:0')
         _ = t + 1.0
         torch.cuda.synchronize(0)
         del t
-        print('CUDA_OPERATIONAL:' + torch.cuda.get_device_name(0))
+        print(f'CUDA_OPERATIONAL:{ver}|' + torch.cuda.get_device_name(0))
     else:
-        print('CPU_OPERATIONAL')
+        print(f'CPU_OPERATIONAL:{ver}')
 except Exception as e:
     print('CUDA_ERROR:' + str(e))
 " 2>$null
@@ -287,64 +319,44 @@ except Exception:
 
 $GpuName = if ($NvidiaGpus) { ($NvidiaGpus | Select-Object -First 1).Name } else { 'NVIDIA GPU' }
 
-if ($TorchCheck -like 'CUDA_OPERATIONAL*' -and $TorchVisionCheck -eq 'TV_OK') {
-    Write-Host "[OK] PyTorch and torchvision are already installed and verified operational ($($TorchCheck.Substring(17)))." -ForegroundColor Green
+if ($TorchCheck -like 'CUDA_OPERATIONAL:2.11.0*' -and $TorchVisionCheck -eq 'TV_OK') {
+    Write-Host "[OK] PyTorch 2.11.0 CUDA and torchvision are already installed and verified operational ($($TorchCheck.Split('|')[-1]))." -ForegroundColor Green
 } elseif ($HasNvidia) {
-    Write-Host "[INFO] NVIDIA GPU detected ($GpuName). Installing CUDA PyTorch and torchvision first..." -ForegroundColor Cyan
-    $TorchInstalled = $false
-
-    if ($env:PYTORCH_CUDA_INDEX) {
-        Write-Host "Fetching CUDA wheels from custom index $($env:PYTORCH_CUDA_INDEX)..."
-        & $VenvPython -m pip install --prefer-binary --index-url $env:PYTORCH_CUDA_INDEX torch==2.15.0 torchvision==0.29.2
-        if ($LASTEXITCODE -ne 0) {
-            & $VenvPython -m pip install --prefer-binary --index-url $env:PYTORCH_CUDA_INDEX torch torchvision
-        }
-        if ($LASTEXITCODE -eq 0) { $TorchInstalled = $true }
-    } else {
-        # Try SOP Sequence tested CUDA builds first, then fallback to compatible CUDA indices
-        $CudaAttempts = @(
-            @{ Index = 'https://download.pytorch.org/whl/cu132'; Pkgs = @('torch==2.15.0', 'torchvision==0.29.2'); Label = 'cu132 (torch 2.15.0)' },
-            @{ Index = 'https://download.pytorch.org/whl/cu130'; Pkgs = @('torch', 'torchvision'); Label = 'cu130' },
-            @{ Index = 'https://download.pytorch.org/whl/cu128'; Pkgs = @('torch', 'torchvision'); Label = 'cu128' },
-            @{ Index = 'https://download.pytorch.org/whl/cu126'; Pkgs = @('torch', 'torchvision'); Label = 'cu126' },
-            @{ Index = 'https://download.pytorch.org/whl/cu124'; Pkgs = @('torch', 'torchvision'); Label = 'cu124' },
-            @{ Index = 'https://download.pytorch.org/whl/cu121'; Pkgs = @('torch', 'torchvision'); Label = 'cu121' }
-        )
-        foreach ($attempt in $CudaAttempts) {
-            Write-Host "Attempting CUDA PyTorch install ($($attempt.Label)) from $($attempt.Index)..." -ForegroundColor Cyan
-            & $VenvPython -m pip install --prefer-binary --index-url $attempt.Index @($attempt.Pkgs)
-            if ($LASTEXITCODE -eq 0) {
-                $KernelOk = & $VenvPython -c "import torch; assert torch.cuda.is_available(); t=torch.ones((1,), device='cuda:0'); assert (t+1).item()==2; torch.cuda.synchronize(0); print('OK')" 2>$null
-                if ($KernelOk -eq 'OK') {
-                    $TorchInstalled = $true
-                    Write-Host "[OK] Verified CUDA PyTorch ($($attempt.Label)) on GPU." -ForegroundColor Green
-                    break
-                }
-                Write-Host "[WARN] Installed $($attempt.Label) but CUDA kernel test failed; trying next fallback..." -ForegroundColor Yellow
-            } else {
-                Write-Host "[WARN] $($attempt.Label) unavailable for this Python/driver; trying next fallback..." -ForegroundColor Yellow
-            }
-        }
-    }
-
-    if (-not $TorchInstalled) {
-        throw "Failed to install a working CUDA PyTorch and torchvision build."
-    }
-} elseif ($TorchCheck -eq 'CPU_OPERATIONAL' -and $TorchVisionCheck -eq 'TV_OK') {
-    Write-Host "[OK] CPU PyTorch and torchvision are installed. (Note: SOP Sequence inference recommends an NVIDIA CUDA GPU)." -ForegroundColor Yellow
-} else {
-    Write-Host "[WARN] No NVIDIA GPU detected. Installing CPU-only PyTorch (SOP Sequence inference recommends CUDA GPU)..." -ForegroundColor Yellow
-    & $VenvPython -m pip install --prefer-binary torch torchvision
+    Write-Host "[INFO] NVIDIA GPU detected ($GpuName). Installing PyTorch 2.11.0+cu128 and torchvision 0.26.0+cu128 first..." -ForegroundColor Cyan
+    $TorchIndex = if ($env:PYTORCH_CUDA_INDEX) { $env:PYTORCH_CUDA_INDEX } else { 'https://download.pytorch.org/whl/cu128' }
+    Write-Host "Installing CUDA PyTorch (torch==2.11.0+cu128, torchvision==0.26.0+cu128) from $TorchIndex..." -ForegroundColor Cyan
+    & $VenvPython -m pip install --prefer-binary --index-url $TorchIndex torch==2.11.0+cu128 torchvision==0.26.0+cu128
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to install CPU PyTorch and torchvision."
+        & $VenvPython -m pip install --prefer-binary --index-url $TorchIndex torch==2.11.0 torchvision==0.26.0
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to install CUDA PyTorch 2.11.0+cu128 and torchvision 0.26.0+cu128."
+    }
+    $KernelOk = & $VenvPython -c "import torch; assert torch.cuda.is_available(); t=torch.ones((1,), device='cuda:0'); assert (t+1).item()==2; torch.cuda.synchronize(0); print('OK')" 2>$null
+    if ($KernelOk -ne 'OK') {
+        throw "Installed PyTorch cu128, but CUDA kernel verification failed. Ensure NVIDIA driver supports CUDA 12.8."
+    }
+    Write-Host "[OK] Verified CUDA PyTorch 2.11.0+cu128 on GPU." -ForegroundColor Green
+} elseif ($TorchCheck -like 'CPU_OPERATIONAL:2.11.0*' -and $TorchVisionCheck -eq 'TV_OK') {
+    Write-Host "[OK] CPU PyTorch 2.11.0 and torchvision are installed. (Note: SOP Sequence training & inference recommend an NVIDIA CUDA GPU)." -ForegroundColor Yellow
+} else {
+    Write-Host "[WARN] No NVIDIA GPU detected. Installing CPU-only PyTorch 2.11.0 (SOP Sequence training/inference recommends CUDA 12.8 GPU)..." -ForegroundColor Yellow
+    & $VenvPython -m pip install --prefer-binary --index-url https://download.pytorch.org/whl/cpu torch==2.11.0 torchvision==0.26.0
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to install CPU PyTorch 2.11.0 and torchvision 0.26.0."
     }
 }
 
-# Install backend + ML requirements (after CUDA PyTorch so PyPI never overwrites CUDA torch)
+# Install backend + unified ML requirements (and post-torch SAM2 + opencv-python fix)
 $BackendCheck = try {
     & $VenvPython -c "
 import importlib.util as u
-pkgs = ['fastapi', 'uvicorn', 'ultralytics', 'cv2', 'mediapipe', 'yaml', 'timm', 'safetensors', 'huggingface_hub', 'scipy', 'torchvision', 'openpyxl', 'PIL']
+pkgs = [
+    'fastapi', 'uvicorn', 'ultralytics', 'cv2', 'mediapipe', 'yaml', 'timm',
+    'transformers', 'tokenizers', 'accelerate', 'qwen_vl_utils', 'av',
+    'safetensors', 'huggingface_hub', 'scipy', 'sklearn', 'torchvision',
+    'openpyxl', 'PIL', 'sam2'
+]
 if all(u.find_spec(p) is not None for p in pkgs):
     print('INSTALLED')
 else:
@@ -353,28 +365,38 @@ else:
 } catch { 'MISSING' }
 
 if ($BackendCheck -eq 'INSTALLED' -and -not $Clean) {
-    Write-Host "[OK] Backend and ML dependencies are already installed." -ForegroundColor Green
+    Write-Host "[OK] Backend and unified ML dependencies are already installed." -ForegroundColor Green
 } else {
     $ReqFile = Join-Path $BackendDir 'requirements.txt'
     if (Test-Path $ReqFile) {
-        Write-Host "Installing backend and ML requirements from $ReqFile..."
-        & $VenvPython -m pip install --prefer-binary -r $ReqFile
+        Write-Host "Installing backend and unified ML requirements from $ReqFile..."
+        if ($HasNvidia) {
+            & $VenvPython -m pip install --prefer-binary -r $ReqFile
+        } else {
+            $FilteredReq = Join-Path $env:TEMP 'sop_req_cpu.txt'
+            Get-Content $ReqFile | Where-Object { $_ -notmatch '^\s*(--extra-index-url|torch==|torchvision==)' } | Set-Content -Path $FilteredReq -Encoding UTF8
+            & $VenvPython -m pip install --prefer-binary -r $FilteredReq
+            Remove-Item -LiteralPath $FilteredReq -Force -ErrorAction SilentlyContinue
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to install Python requirements from $ReqFile."
         }
     }
-    Write-Host "Installing mediapipe (--no-deps to preserve opencv-python)..."
-    & $VenvPython -m pip install --prefer-binary --no-deps mediapipe==1.2.3
+
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        throw "git is required to install sam2. Please install Git for Windows and re-run setup."
+    }
+    Write-Host "Installing SAM2 (SAM2_BUILD_CUDA=0, --no-build-isolation)..." -ForegroundColor Cyan
+    $env:SAM2_BUILD_CUDA = '0'
+    & $VenvPython -m pip install --no-build-isolation "git+https://github.com/facebookresearch/sam2.git"
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "[WARN] Failed to install mediapipe==1.2.3; trying mediapipe==1.2.0 (--no-deps)..." -ForegroundColor Yellow
-        & $VenvPython -m pip install --prefer-binary --no-deps mediapipe==1.2.0
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "[WARN] Failed to install mediapipe==1.2.0; falling back to latest mediapipe (--no-deps)..." -ForegroundColor Yellow
-            & $VenvPython -m pip install --prefer-binary --no-deps mediapipe
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to install mediapipe (--no-deps)."
-            }
-        }
+        throw "Failed to install sam2 from GitHub."
+    }
+    Write-Host "Ensuring clean opencv-python==4.13.0.92 (removing opencv-contrib-python if pulled)..." -ForegroundColor Cyan
+    & $VenvPython -m pip uninstall -y opencv-contrib-python 2>$null | Out-Null
+    & $VenvPython -m pip install --force-reinstall --no-deps opencv-python==4.13.0.92
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to enforce opencv-python==4.13.0.92."
     }
 }
 
@@ -497,11 +519,18 @@ try:
     import torchvision
     import importlib.metadata
     import timm
+    import transformers
+    import tokenizers
+    import accelerate
     import safetensors
     import huggingface_hub
+    import qwen_vl_utils
+    import av
     import mediapipe
     import openpyxl
     import yaml
+    import sklearn
+    import sam2
     from ultralytics import YOLO
     import sop_sequence
     from sop_sequence import infer, train
@@ -514,9 +543,9 @@ except Exception as e:
 " 2>&1
 
 if ($LASTEXITCODE -ne 0 -or -not ($SmokeTestResult -match '^PASS\|')) {
-    throw "Pre-flight inference verification failed: $SmokeTestResult. Inference would fail at runtime."
+    throw "Pre-flight verification failed: $SmokeTestResult. Training/inference would fail at runtime."
 }
-Write-Host "[OK] Pre-flight inference smoke test PASSED! (YOLO, MediaPipe, timm, safetensors, sop_sequence, openpyxl, and torchvision ready)." -ForegroundColor Green
+Write-Host "[OK] Pre-flight unified ML smoke test PASSED! (YOLO, MediaPipe, Transformers, Accelerate, SAM2, timm, sop_sequence ready)." -ForegroundColor Green
 
 # ------------------------------------------------------------------------------
 # Completion Summary
