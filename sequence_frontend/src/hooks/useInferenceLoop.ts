@@ -78,6 +78,14 @@ export function useInferenceLoop({
               useInferenceStore.getState().setActiveModel(resolvedModel);
             }
 
+            if (data.sequence_history_sync && Array.isArray(data.completed_sequences)) {
+              useInferenceStore.getState().setSequenceHistory(data.completed_sequences);
+              if (data.cycle_counts && typeof data.cycle_counts === 'object') {
+                useInferenceStore.getState().setCycleCounts(data.cycle_counts);
+              }
+              return;
+            }
+
             if (data.sequence_completed) {
               const seqName = String(data.sequence_name || `sequence_${String(data.sequence_index || 1).padStart(3, '0')}`);
               const seqVerdict = String(data.verdict || data.cycle_state || 'COMPLETED').toUpperCase();
@@ -86,6 +94,22 @@ export function useInferenceLoop({
                 : Array.isArray(data.sequence)
                   ? data.sequence.map((x: any) => (typeof x === 'number' ? x : Number(x?.step))).filter((n: number) => Number.isFinite(n))
                   : [];
+              const rawSteps = Array.isArray(data.steps) && data.steps.length > 0
+                ? data.steps
+                : (useInferenceStore.getState().stats.steps || []);
+              const parsedSteps = rawSteps.map((s: any, idx: number) => ({
+                step: Number(s?.step ?? idx + 1),
+                label: String(s?.label || s?.action_query || s?.text || ''),
+                status: String(
+                  s?.status ||
+                  s?.kind ||
+                  (typeof s?.done === 'boolean'
+                    ? (s.done ? 'OK' : 'MISSING')
+                    : (orderDone.includes(Number(s?.step ?? idx + 1)) ? 'OK' : 'PENDING'))
+                ),
+                done_s: s?.done_s ?? s?.t ?? null,
+              }));
+              const stepsTotal = parsedSteps.length > 0 ? parsedSteps.length : undefined;
               useInferenceStore.getState().addCompletedSequence({
                 sequence_index: Number(data.sequence_index || 1),
                 sequence_name: seqName,
@@ -94,31 +118,57 @@ export function useInferenceLoop({
                 output_dir: data.output_dir || null,
                 order_done: orderDone,
                 steps_done: orderDone.length,
-                steps_total: Array.isArray(data.steps) ? data.steps.length : undefined,
+                steps_total: stepsTotal,
                 completed_at: new Date().toLocaleTimeString(),
               });
-              setDetections([]);
-              resetBBoxCache();
-              useInferenceStore.getState().setStats({
-                sequence: [],
-                order_done: [],
-                in_progress: [],
-                warnings: [],
-                steps_done: 0,
-                verdict: null,
-                final: false,
-                ml_status: 'INSPECTING',
-                cycle_state: 'WAITING',
-                cycle_reason: data.cycle_reason || null,
+              if (data.cycle_counts && typeof data.cycle_counts === 'object') {
+                useInferenceStore.getState().setCycleCounts(data.cycle_counts);
+              }
+              const curStats = useInferenceStore.getState().stats;
+              if (!curStats.sequence_name || curStats.sequence_name === seqName) {
+                setDetections([]);
+                resetBBoxCache();
+                setFramesProcessed(0);
+                useInferenceStore.getState().setStats({
+                  sequence: [],
+                  order_done: [],
+                  in_progress: [],
+                  warnings: [],
+                  steps_done: 0,
+                  frame: 0,
+                  t: 0,
+                  verdict: null,
+                  final: false,
+                  status: 'INSPECTING',
+                  ml_status: 'INSPECTING',
+                  sequence_name: null,
+                  cycle_state: 'WAITING',
+                  cycle_reason: data.cycle_reason || null,
+                });
+              }
+              useInferenceStore.getState().setCanvasVerdict({
+                sequence_name: seqName,
+                verdict: seqVerdict,
+                order_done: orderDone,
+                steps: parsedSteps,
+                steps_done: orderDone.length,
+                steps_total: stepsTotal,
+                anomalies: Array.isArray(data.anomalies) ? data.anomalies.map(String) : undefined,
+                output_dir: data.output_dir || null,
+                created_at: Date.now(),
               });
-              const toastKind = seqVerdict === 'ANOMALY' ? 'error' : seqVerdict === 'ABORTED' ? 'info' : 'success';
-              const savedNote = data.output_dir ? ` • Saved to ${seqName}` : '';
-              showToast(toastKind, `${seqName}: ${seqVerdict}${savedNote}`);
               addLog(
                 `${seqName} finished (${seqVerdict})${data.output_dir ? ` -> ${data.output_dir}` : ' (not saved)'}`,
                 seqVerdict === 'ANOMALY' ? 'error' : seqVerdict === 'ABORTED' ? 'info' : 'success'
               );
               return;
+            }
+
+            if (
+              String(data.cycle_state || '').toUpperCase() === 'ACTIVE' &&
+              useInferenceStore.getState().canvasVerdict
+            ) {
+              useInferenceStore.getState().setCanvasVerdict(null);
             }
 
             useInferenceStore.getState().setStats(data);
@@ -164,7 +214,7 @@ export function useInferenceLoop({
                 const errDetail = data.error || data.anomalies?.join(', ') || data.message || 'Camera inference failed';
                 showToast('error', `Inference error: ${errDetail}`);
                 addLog(`Inference stopped on error: ${errDetail}`, 'error');
-              } else if (data.done) {
+              } else if (data.done && lowerStatus !== 'stopped') {
                 const vText = data.verdict ? ` (${data.verdict})` : '';
                 showToast('success', `Camera inspection completed${vText}.`);
                 addLog(`Camera inspection completed${vText}.`, 'success');

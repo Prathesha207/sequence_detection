@@ -83,9 +83,38 @@ export interface CompletedSequenceEntry {
   completed_at: string;
 }
 
+export interface CycleCounts {
+  cycles: number;
+  normal: number;
+  anomaly: number;
+  uncertain: number;
+  aborted: number;
+}
+
+export interface CanvasVerdictStep {
+  step: number;
+  label: string;
+  status: string;
+  done_s?: number | null;
+}
+
+export interface CanvasVerdictData {
+  sequence_name: string;
+  verdict: string;
+  order_done: number[];
+  steps: CanvasVerdictStep[];
+  steps_done: number;
+  steps_total?: number;
+  anomalies?: string[];
+  output_dir?: string | null;
+  created_at: number;
+}
+
 interface InferenceStoreState {
   stats: InferenceStats;
   sequenceHistory: CompletedSequenceEntry[];
+  cycleCounts: CycleCounts | null;
+  canvasVerdict: CanvasVerdictData | null;
   activeModel: string;
   availableModels: SOPModel[];
   isVideoLoading: boolean;
@@ -102,6 +131,9 @@ interface InferenceStoreState {
   replaceStats: (stats: InferenceStats) => void;
   resetStats: () => void;
   addCompletedSequence: (entry: CompletedSequenceEntry) => void;
+  setSequenceHistory: (entries: CompletedSequenceEntry[]) => void;
+  setCycleCounts: (counts: CycleCounts | null) => void;
+  setCanvasVerdict: (verdict: CanvasVerdictData | null) => void;
   clearSequenceHistory: () => void;
 }
 
@@ -141,6 +173,8 @@ const initialStats: InferenceStats = {
 export const useInferenceStore = create<InferenceStoreState>((set) => ({
   stats: initialStats,
   sequenceHistory: [],
+  cycleCounts: null,
+  canvasVerdict: null,
   activeModel: '',
   availableModels: [],
   isVideoLoading: false,
@@ -161,8 +195,14 @@ export const useInferenceStore = create<InferenceStoreState>((set) => ({
   })),
   replaceStats: (stats) => set({ stats }),
   resetStats: () => set({ stats: initialStats }),
-  addCompletedSequence: (entry) => set((state) => ({
-    sequenceHistory: [entry, ...state.sequenceHistory].slice(0, 50),
-  })),
-  clearSequenceHistory: () => set({ sequenceHistory: [] }),
+  addCompletedSequence: (entry) => set((state) => {
+    const rest = state.sequenceHistory.filter((item) => item.sequence_index !== entry.sequence_index);
+    return {
+      sequenceHistory: [entry, ...rest].slice(0, 50),
+    };
+  }),
+  setSequenceHistory: (entries) => set({ sequenceHistory: Array.isArray(entries) ? entries.slice(0, 50) : [] }),
+  setCycleCounts: (counts) => set({ cycleCounts: counts }),
+  setCanvasVerdict: (canvasVerdict) => set({ canvasVerdict }),
+  clearSequenceHistory: () => set({ sequenceHistory: [], cycleCounts: null, canvasVerdict: null }),
 }));

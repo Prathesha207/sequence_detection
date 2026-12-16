@@ -17,6 +17,7 @@ import { CameraLeftToolbar } from './canvas/CameraLeftToolbar';
 import { TopToolbar } from './canvas/TopToolbar';
 import { StatusBar } from './canvas/StatusBar';
 import { LoadingOverlay } from './canvas/LoadingOverlay';
+import { CanvasVerdictOverlay } from './canvas/CanvasVerdictOverlay';
 
 // Extracted Canvas Hooks
 import { useFullscreen } from '../hooks/useFullscreen';
@@ -152,6 +153,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   }, []);
 
   const backendStats = useInferenceStore((state) => state.stats);
+  const canvasVerdict = useInferenceStore((state) => state.canvasVerdict);
+  const setCanvasVerdict = useInferenceStore((state) => state.setCanvasVerdict);
 
   const isVideoSource = sourceType === 'uploaded-video';
   const isCameraSource = sourceType === 'oak-camera' || sourceType === 'webcam';
@@ -160,12 +163,20 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   const isWaitingForVideo = isVideoSource && !hasActiveVideo;
   const isCameraOffline = isCameraSource && !isCameraConnected && !hasCameraRecording;
 
-  // Ensure stream reconnects cleanly whenever running state starts or camera stream toggles
+  // Ensure stream connects cleanly when streaming starts or video/recording changes.
+  // Avoid tearing down an already-live MJPEG camera stream just because inference started/stopped.
   useEffect(() => {
-    if (isRunning || (isCameraSource && isStreaming)) {
+    if (!isCameraSource || hasCameraRecording) {
+      setStreamCacheBuster(Date.now());
+      if (isRunning) setShowAllBoxes(false);
+    }
+  }, [isRunning, isCameraSource, videoSessionId, cameraRecordSessionId, hasCameraRecording]);
+
+  useEffect(() => {
+    if (isCameraSource && !hasCameraRecording && isStreaming) {
       setStreamCacheBuster(Date.now());
     }
-  }, [isRunning, isCameraSource, isStreaming]);
+  }, [isCameraSource, hasCameraRecording, isStreaming]);
 
   const effectiveFramesProcessed = framesProcessed || (typeof backendStats?.frame === 'number' ? backendStats.frame : 0);
   const hasInferenceResult = (effectiveFramesProcessed > 0 || detections.length > 0) && detections.length > 0;
@@ -229,23 +240,24 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     }
   }, [handleSelectVideoAndStart, onRegisterTriggerUpload]);
 
-  // Cache buster for stream URL
+  // Clear stale bounding boxes when inference starts in video/camera mode
   useEffect(() => {
-    setStreamCacheBuster(Date.now());
     if (isRunning) setShowAllBoxes(false);
-  }, [isRunning, videoSessionId, cameraRecordSessionId]);
+  }, [isRunning]);
 
   useEffect(() => {
-    if (backendStats?.status === 'stopped' && !isRunning) {
+    if (backendStats?.status === 'stopped' && !isRunning && (!isCameraSource || hasCameraRecording)) {
       setStreamCacheBuster(Date.now());
     }
-  }, [backendStats?.status, isRunning]);
+  }, [backendStats?.status, isRunning, isCameraSource, hasCameraRecording]);
 
-  // When window is un-minimized or focused, immediately refresh stream URL to display latest frame
+  // When window is un-minimized or focused, refresh static/video stream URL (skip live camera if already streaming cleanly)
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        setStreamCacheBuster(Date.now());
+        if (!isCameraSource || hasCameraRecording || streamError) {
+          setStreamCacheBuster(Date.now());
+        }
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -254,7 +266,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleVisibilityChange);
     };
-  }, []);
+  }, [isCameraSource, hasCameraRecording, streamError]);
 
   const effectiveVideoUrl = useMemo(() => {
     if (!hasActiveVideo) return undefined;
@@ -575,6 +587,13 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
             </span>
           </div>
         </div>
+      )}
+
+      {!isOverlayShowing && isCameraSource && !hasCameraRecording && canvasVerdict && (
+        <CanvasVerdictOverlay
+          data={canvasVerdict}
+          onClose={() => setCanvasVerdict(null)}
+        />
       )}
 
       {/* Floating Bottom Status Bar */}

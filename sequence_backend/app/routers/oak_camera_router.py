@@ -139,7 +139,7 @@ async def stream(request: Request, session_id: Optional[str] = "live"):
 
         try:
             while True:
-                if frames_sent % 30 == 0:
+                if frames_sent % 10 == 0:
                     if await request.is_disconnected():
                         logger.info(f"[STREAM] Client disconnected — frames sent: {frames_sent}")
                         break
@@ -562,18 +562,48 @@ async def inference_ws(websocket: WebSocket, session_id: str):
     logger.info(f"[INFERENCE WS] Waiting for inference results — inference_running: {oak_camera_service._inference_thread is not None and oak_camera_service._inference_thread.is_alive()}")
 
     results_sent = 0
+    sub_queue = oak_camera_service.subscribe_inference_ws()
+    if sub_queue is None:
+        logger.info(f"[INFERENCE WS] Inference not active — closing session: {session_id}")
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+        return
+
+    recv_task: asyncio.Task | None = asyncio.create_task(websocket.receive())
+    get_task: asyncio.Task | None = None
 
     try:
         while True:
-            result = await oak_camera_service.get_inference_result(timeout=1.0)
+            if get_task is None:
+                get_task = asyncio.create_task(sub_queue.get())
 
-            if result is None:
-                # Inference has stopped — queue was cleared; exit so the event loop is not starved
-                if oak_camera_service._inference_result_queue is None:
+            done_tasks, _ = await asyncio.wait(
+                [get_task, recv_task],
+                timeout=1.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if recv_task in done_tasks:
+                try:
+                    msg = recv_task.result()
+                except WebSocketDisconnect:
+                    logger.info(f"[INFERENCE WS] Client disconnected — session: {session_id} | total sent: {results_sent}")
+                    break
+                if msg.get("type") == "websocket.disconnect":
+                    logger.info(f"[INFERENCE WS] Client disconnected — session: {session_id} | total sent: {results_sent}")
+                    break
+                recv_task = asyncio.create_task(websocket.receive())
+
+            if get_task not in done_tasks:
+                if not oak_camera_service._inference_ws_active and sub_queue.empty():
                     logger.info(f"[INFERENCE WS] Inference stopped — closing")
                     break
                 continue
 
+            result = get_task.result()
+            get_task = None
             results_sent += 1
 
             # Terminal result — send it, then close cleanly
@@ -582,18 +612,19 @@ async def inference_ws(websocket: WebSocket, session_id: str):
                 await websocket.send_json(result)
                 break
 
-            logger.info(
-                f"[INFERENCE WS] #{results_sent} → status={result.get('status')} | "
-                f"record={result.get('record')} | "
-                f"detections={len(result.get('detections', []))} | "
-                f"fps={result.get('metrics', {}).get('fps', '?')} | "
-                f"gpu={result.get('metrics', {}).get('gpu_pct', '?')}% | "
-                f"latency={result.get('metrics', {}).get('latency_ms', '?')}ms"
-            )
+            if not result.get("sequence_history_sync"):
+                logger.info(
+                    f"[INFERENCE WS] #{results_sent} → status={result.get('status')} | "
+                    f"record={result.get('record')} | "
+                    f"detections={len(result.get('detections', []))} | "
+                    f"fps={result.get('metrics', {}).get('fps', '?')} | "
+                    f"gpu={result.get('metrics', {}).get('gpu_pct', '?')}% | "
+                    f"latency={result.get('metrics', {}).get('latency_ms', '?')}ms"
+                )
 
             ws_result = dict(result)
             if "_raw_frame" in ws_result:
-                import cv2, base64, asyncio
+                import base64
                 frame = ws_result.pop("_raw_frame")
                 loop = asyncio.get_running_loop()
                 def _encode():
@@ -608,6 +639,14 @@ async def inference_ws(websocket: WebSocket, session_id: str):
     except Exception as e:
         logger.error(f"[INFERENCE WS] Error: {e}", exc_info=True)
     finally:
+        for t in (get_task, recv_task):
+            if t is not None and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, WebSocketDisconnect, Exception):
+                    pass
+        oak_camera_service.unsubscribe_inference_ws(sub_queue)
         logger.info(f"[INFERENCE WS] Closed — session: {session_id}")
         if websocket.client_state != WebSocketState.DISCONNECTED:
             try:

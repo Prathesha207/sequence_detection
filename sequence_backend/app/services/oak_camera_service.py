@@ -117,7 +117,11 @@ class OakCameraService:
         self._inference_cleanup_event.set()
         self._inference_lifecycle_lock = threading.Lock()
         self._inference_run_id: int = 0
-        self._inference_result_queue: asyncio.Queue | None = None
+        self._inference_ws_active: bool = False
+        self._inference_subscribers: set[asyncio.Queue] = set()
+        self._inference_sub_lock = threading.Lock()
+        self._inference_history: list[dict] = []
+        self._inference_cycle_counts: dict | None = None
         self._inference_loop: asyncio.AbstractEventLoop | None = None
         self._inference_session_id: str | None = None
         self._inference_save_results: bool = True
@@ -1498,9 +1502,10 @@ class OakCameraService:
         from app.core.app_paths import get_camera_inference_base_dir
         from app.services.inference.camera_inference_service import (
             clear_session,
-            complete_and_restart_cycle,
             finish_session,
+            render_annotated_frame,
             render_verdict_card,
+            reset_cycle_telemetry,
             run_inference,
         )
         from app.services.inference_recording_service import InferenceRecorder
@@ -1524,7 +1529,7 @@ class OakCameraService:
         seq_num = 0
         sequence_label = ""
         last_annotated = None
-        preroll: deque[tuple[float, np.ndarray, np.ndarray]] = deque(maxlen=60)
+        preroll: deque[tuple[float, np.ndarray, dict]] = deque(maxlen=60)
         last_seen_seq = -1
 
         def _ensure_run_dir() -> str:
@@ -1585,11 +1590,7 @@ class OakCameraService:
                                     "latency_ms": 0,
                                 },
                             }
-                            if self._inference_result_queue is not None and self._inference_loop is not None:
-                                asyncio.run_coroutine_threadsafe(
-                                    self._async_inference_push(done_result),
-                                    self._inference_loop,
-                                )
+                            self._push_inference_event(done_result, critical=True)
                         break
                     self._latest_bgr = frame
                 else:
@@ -1599,8 +1600,9 @@ class OakCameraService:
                     last_seen_seq = self._latest_bgr_seq
                     frame = self._latest_bgr
 
-                # ── Run inference on exact frame passed to ML ──────────────────
-                raw_ml_frame = frame.copy()
+                # ── Run inference on exact frame passed to ML (zero-copy; _convert_loop produces a fresh array) ──
+                raw_ml_frame = frame
+                want_draw = save_enabled and ((not continuous_mode) or sequence_active)
                 t_start = time.perf_counter()
                 infer_res = run_inference(
                     raw_ml_frame,
@@ -1608,6 +1610,7 @@ class OakCameraService:
                     video_name=self._current_video_name,
                     model_name=getattr(self, "_current_model_name", None),
                     cycle_mode=continuous_mode,
+                    draw_annotated=want_draw,
                 )
                 latency_ms = (time.perf_counter() - t_start) * 1000
 
@@ -1643,12 +1646,16 @@ class OakCameraService:
                 # ── Continuous cycle transitions & per-sequence recording ──────
                 cycle_state = str(result.get("cycle_state") or "").upper()
                 cycle_reason = result.get("cycle_reason") or ""
+                cycle_done = bool(result.get("cycle_done")) or (cycle_state in ("COMPLETED", "ABORTED"))
 
                 if continuous_mode and cycle_state:
                     if cycle_state == "ACTIVE" and not sequence_active:
                         seq_num += 1
                         sequence_label = f"sequence_{seq_num:03d}"
                         sequence_active = True
+                        logger.info(
+                            f"[INFERENCE] {sequence_label} started ({cycle_reason or 'unit_arrived'})"
+                        )
                         if save_enabled:
                             h, w = raw_ml_frame.shape[:2]
                             rec_fmt = self._resolve_recording_format()
@@ -1665,17 +1672,34 @@ class OakCameraService:
                             )
                             recording_active = True
                             now_mono = time.monotonic()
-                            recent = [(t_m, rf, af) for (t_m, rf, af) in preroll if (now_mono - t_m) <= 1.5]
+                            recent = [(t_m, rf, r_res) for (t_m, rf, r_res) in preroll if (now_mono - t_m) <= 1.5]
                             origin_t = recent[0][0] if recent else now_mono
                             recorder._start_mono = origin_t
-                            for t_m, rf, af in recent:
+                            for t_m, rf, r_res in recent:
+                                af = render_annotated_frame(rf, r_res)
                                 recorder.write(rf, af, pts_ms=int((t_m - origin_t) * 1000))
+                            if not want_draw:
+                                annotated_frame = render_annotated_frame(raw_ml_frame, result)
                         preroll.clear()
                     elif not sequence_active and cycle_state == "WAITING" and save_enabled:
-                        preroll.append((time.monotonic(), raw_ml_frame, annotated_frame.copy()))
+                        preroll.append((time.monotonic(), raw_ml_frame, result))
 
-                    result["sequence_index"] = seq_num if sequence_active else seq_num
+                    result["sequence_index"] = seq_num if sequence_active else None
                     result["sequence_name"] = sequence_label if sequence_active else None
+
+                    # While WAITING between cycles (e.g. finished box still on table), keep sidebar
+                    # clean so table-clearing detections do not flash false OUT OF ORDER alerts.
+                    if cycle_state == "WAITING" and not sequence_active:
+                        result["status"] = "INSPECTING"
+                        result["ml_status"] = "INSPECTING"
+                        result["sequence"] = []
+                        result["order_done"] = []
+                        result["in_progress"] = []
+                        result["warnings"] = []
+                        result["steps_done"] = 0
+                        result["verdict"] = None
+                        result["anomalies"] = []
+                        result["final"] = False
                 else:
                     # Offline / single-cycle fallback recording
                     record_flag = bool(
@@ -1715,25 +1739,49 @@ class OakCameraService:
                     result["video_name"] = self._current_video_name
                     result["_raw_frame"] = frame
 
-                # Push per-frame result to WebSocket
-                if self._inference_result_queue is not None and self._inference_loop is not None:
-                    asyncio.run_coroutine_threadsafe(
-                        self._async_inference_push(result),
-                        self._inference_loop,
-                    )
-
                 if recording_active and recorder is not None:
                     recorder.write(raw_ml_frame, annotated_frame)
                     last_annotated = annotated_frame
 
-                # Finalize finished or aborted continuous sequence cleanly
-                if continuous_mode and cycle_state in ("COMPLETED", "ABORTED") and sequence_active:
-                    verdict = complete_and_restart_cycle(session_id) or {}
-                    final_status = (
-                        "ABORTED"
-                        if cycle_state == "ABORTED"
-                        else str(verdict.get("verdict") or "NORMAL").upper()
-                    )
+                # Finalize cycle using ML 1.0.22 auto_next verdict (ML returns instant _live_verdict on result)
+                if continuous_mode and cycle_done and sequence_active:
+                    verdict = dict(result.get("cycle_verdict") or {})
+                    # Enrich 1.0.22 _live_verdict steps ({step, label, done}) with status + done_s from last frame
+                    if isinstance(verdict.get("steps"), list):
+                        live_seq_by_step = {
+                            int(item["step"]): item
+                            for item in (result.get("sequence") or [])
+                            if isinstance(item, dict) and item.get("step") is not None
+                        }
+                        enriched_steps = []
+                        for st in verdict["steps"]:
+                            if not isinstance(st, dict):
+                                continue
+                            s_copy = dict(st)
+                            try:
+                                sid = int(s_copy.get("step") or 0)
+                            except Exception:
+                                sid = 0
+                            live_item = live_seq_by_step.get(sid) or {}
+                            if not s_copy.get("status"):
+                                live_kind = str(live_item.get("kind") or "").lower()
+                                if live_kind in ("out_of_order", "out of order") or live_item.get("in_order") is False:
+                                    s_copy["status"] = "OUT OF ORDER"
+                                elif s_copy.get("done") is True:
+                                    s_copy["status"] = "OK"
+                                else:
+                                    s_copy["status"] = "MISSING"
+                            if s_copy.get("done_s") is None and live_item.get("t") is not None:
+                                s_copy["done_s"] = live_item.get("t")
+                            enriched_steps.append(s_copy)
+                        verdict["steps"] = enriched_steps
+
+                    if cycle_state == "ABORTED" and int(verdict.get("steps_done") or result.get("steps_done") or 0) == 0:
+                        final_status = "ABORTED"
+                    else:
+                        default_status = "ANOMALY" if cycle_state == "ABORTED" else "NORMAL"
+                        final_status = str(verdict.get("verdict") or default_status).upper()
+
                     saved_dir = None
                     if save_enabled and recorder is not None:
                         if cycle_state == "COMPLETED" and last_annotated is not None:
@@ -1747,9 +1795,11 @@ class OakCameraService:
                             "cycle_state": cycle_state,
                             "cycle_reason": cycle_reason,
                             "final_status": final_status,
+                            "cycle_counts": result.get("cycle_counts"),
                         }
                         saved_dir = recorder.stop(final_status=final_status, verdict=payload_json)
                         recorder = None
+                    reset_cycle_telemetry(session_id)
                     recording_active = False
                     sequence_active = False
                     last_annotated = None
@@ -1759,30 +1809,32 @@ class OakCameraService:
                         **verdict,
                         "session_id": session_id,
                         "kind": "camera",
-                        "model": result.get("model"),
+                        "model": result.get("model") or verdict.get("model"),
                         "sequence_completed": True,
                         "sequence_index": seq_num,
                         "sequence_name": sequence_label,
                         "cycle_state": cycle_state,
                         "cycle_reason": cycle_reason,
                         "verdict": final_status,
+                        "order_done": verdict.get("sequence") or result.get("order_done") or [],
+                        "cycle_counts": result.get("cycle_counts"),
                         "output_dir": saved_dir,
                         "saving_enabled": save_enabled,
                         "metrics": result.get("metrics"),
                         "done": False,
                     }
-                    if self._inference_result_queue is not None and self._inference_loop is not None:
-                        asyncio.run_coroutine_threadsafe(
-                            self._async_inference_push(seq_event),
-                            self._inference_loop,
-                        )
+                    self._push_inference_event(seq_event, critical=True)
                     logger.info(
                         f"[INFERENCE] {sequence_label} finalized ({final_status}) | saved={saved_dir or 'none'}"
                     )
+                else:
+                    # Push per-frame result when not on a terminal transition (transition sends seq_event cleanly)
+                    self._push_inference_event(result)
 
         except Exception as e:
             logger.error(f"[INFERENCE] Thread error: {e}", exc_info=True)
         finally:
+            discard_idle = bool(continuous_mode and not sequence_active and recorder is None)
             if recorder is not None:
                 logger.info(f"[INFERENCE] Finalizing active recorder ({sequence_label or 'sequence'}) on exit")
                 final_verdict = None
@@ -1793,7 +1845,7 @@ class OakCameraService:
                 end_status = str((final_verdict or {}).get("verdict") or "STOPPED").upper()
                 recorder.stop(final_status=end_status, verdict=final_verdict)
             try:
-                clear_session(session_id)
+                clear_session(session_id, discard_unfinished=discard_idle)
             except Exception as cleanup_err:
                 logger.warning(f"[INFERENCE] clear_session on worker exit failed: {cleanup_err}")
             if self._inference_thread is threading.current_thread():
@@ -2012,19 +2064,132 @@ class OakCameraService:
         self._offline_stop.clear()
         logger.info("[OFFLINE] Thread stopped")
 
-    async def _async_inference_push(self, result: dict) -> None:
-        """Drop-oldest push into inference result queue."""
-        if self._inference_result_queue is None:
+    @staticmethod
+    def _is_critical_ws_payload(item: dict) -> bool:
+        return bool(
+            item.get("sequence_completed")
+            or item.get("sequence_history_sync")
+            or item.get("done")
+        )
+
+    def _upsert_sequence_history(self, entry: dict) -> None:
+        idx = entry.get("sequence_index")
+        rest = [e for e in self._inference_history if e.get("sequence_index") != idx]
+        self._inference_history = [entry, *rest][:50]
+
+    def _dispatch_inference_payload(self, result: dict, critical: bool = False) -> None:
+        """Broadcast one inference message to all active WebSocket subscriber queues (runs on event loop)."""
+        if not self._inference_ws_active:
             return
-        if self._inference_result_queue.full():
-            try:
-                self._inference_result_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
+
+        if result.get("sequence_completed"):
+            order_done = result.get("order_done") or result.get("sequence") or []
+            steps_list = result.get("steps")
+            entry = {
+                "sequence_index": int(result.get("sequence_index") or 1),
+                "sequence_name": str(result.get("sequence_name") or ""),
+                "verdict": str(result.get("verdict") or result.get("cycle_state") or "COMPLETED").upper(),
+                "cycle_reason": result.get("cycle_reason"),
+                "output_dir": result.get("output_dir"),
+                "order_done": list(order_done) if isinstance(order_done, list) else [],
+                "steps_done": len(order_done) if isinstance(order_done, list) else 0,
+                "steps_total": len(steps_list) if isinstance(steps_list, list) else None,
+                "completed_at": time.strftime("%I:%M:%S %p").lstrip("0"),
+            }
+            self._upsert_sequence_history(entry)
+            if isinstance(result.get("cycle_counts"), dict):
+                self._inference_cycle_counts = dict(result["cycle_counts"])
+
+        with self._inference_sub_lock:
+            subs = list(self._inference_subscribers)
+
+        for q in subs:
+            if not q.full():
+                try:
+                    q.put_nowait(result)
+                    continue
+                except asyncio.QueueFull:
+                    pass
+
+            if critical:
+                # Preserve critical lifecycle events while evicting oldest non-critical frames.
+                kept: list[dict] = []
+                while not q.empty():
+                    try:
+                        item = q.get_nowait()
+                        if self._is_critical_ws_payload(item):
+                            kept.append(item)
+                    except asyncio.QueueEmpty:
+                        break
+                for k_item in kept[-(q.maxsize - 1):] if q.maxsize > 1 else []:
+                    try:
+                        q.put_nowait(k_item)
+                    except asyncio.QueueFull:
+                        break
+                try:
+                    q.put_nowait(result)
+                except asyncio.QueueFull:
+                    pass
+            else:
+                # Drop oldest non-critical frame for normal telemetry.
+                drained: list[dict] = []
+                dropped_frame = False
+                while not q.empty():
+                    try:
+                        item = q.get_nowait()
+                        if not dropped_frame and not self._is_critical_ws_payload(item):
+                            dropped_frame = True
+                            continue
+                        drained.append(item)
+                    except asyncio.QueueEmpty:
+                        break
+                for d_item in drained:
+                    try:
+                        q.put_nowait(d_item)
+                    except asyncio.QueueFull:
+                        break
+                if dropped_frame or not q.full():
+                    try:
+                        q.put_nowait(result)
+                    except asyncio.QueueFull:
+                        pass
+
+    def _push_inference_event(self, result: dict, critical: bool = False) -> None:
+        loop = self._inference_loop
+        if not self._inference_ws_active or loop is None:
+            return
         try:
-            self._inference_result_queue.put_nowait(result)
-        except asyncio.QueueFull:
+            loop.call_soon_threadsafe(self._dispatch_inference_payload, result, critical)
+        except RuntimeError:
             pass
+
+    def subscribe_inference_ws(self) -> asyncio.Queue | None:
+        if not self._inference_ws_active:
+            return None
+        q: asyncio.Queue = asyncio.Queue(maxsize=32)
+        with self._inference_sub_lock:
+            if not self._inference_ws_active:
+                return None
+            if self._inference_history:
+                try:
+                    q.put_nowait(
+                        {
+                            "sequence_history_sync": True,
+                            "completed_sequences": list(self._inference_history),
+                            "cycle_counts": dict(self._inference_cycle_counts) if self._inference_cycle_counts else None,
+                            "done": False,
+                        }
+                    )
+                except asyncio.QueueFull:
+                    pass
+            self._inference_subscribers.add(q)
+        return q
+
+    def unsubscribe_inference_ws(self, q: asyncio.Queue | None) -> None:
+        if q is None:
+            return
+        with self._inference_sub_lock:
+            self._inference_subscribers.discard(q)
 
     def _collect_folder_videos(self, folder_path: str) -> list[str]:
         """Return sorted list of video file paths found directly inside folder_path."""
@@ -2053,9 +2218,8 @@ class OakCameraService:
     ) -> dict:
         with self._inference_lifecycle_lock:
             if self._inference_thread and self._inference_thread.is_alive() and not self._inference_stop.is_set():
-                if self._inference_result_queue is None:
-                    self._inference_loop = loop
-                    self._inference_result_queue = asyncio.Queue(maxsize=4)
+                self._inference_loop = loop
+                self._inference_ws_active = True
                 logger.warning("[INFERENCE] Already running")
                 return {"status": "already_running"}
 
@@ -2076,16 +2240,14 @@ class OakCameraService:
         with self._inference_lifecycle_lock:
             if self._inference_thread and self._inference_thread.is_alive():
                 if not self._inference_stop.is_set():
-                    if self._inference_result_queue is None:
-                        self._inference_loop = loop
-                        self._inference_result_queue = asyncio.Queue(maxsize=4)
+                    self._inference_loop = loop
+                    self._inference_ws_active = True
                     return {"status": "already_running"}
                 return {"status": "error", "message": "Previous inference is still stopping — please try again"}
 
             logger.info(f"[INFERENCE] Mode: {'OFFLINE' if offline else 'ONLINE'} — session: {session_id} — model: {model_name}")
 
-            # Set up queue and loop FIRST so the WebSocket can connect even if validation fails.
-            # Validation errors are pushed as a result so the WS receives them before closing.
+            # Enable pub-sub broadcast FIRST so the WebSocket can connect even if validation fails.
             from app.core.app_paths import get_bool_setting
             self._inference_run_id += 1
             run_id = self._inference_run_id
@@ -2099,13 +2261,14 @@ class OakCameraService:
                 else bool(save_results)
             )
             self._inference_continuous = bool(continuous) and (not offline)
-            self._inference_result_queue = asyncio.Queue(maxsize=4)
+            self._inference_history = []
+            self._inference_cycle_counts = None
+            with self._inference_sub_lock:
+                self._inference_subscribers.clear()
+                self._inference_ws_active = True
 
             def _push_error(msg: str) -> None:
-                asyncio.run_coroutine_threadsafe(
-                    self._async_inference_push({"status": "ERROR", "error": msg, "done": True}),
-                    loop,
-                )
+                self._push_inference_event({"status": "ERROR", "error": msg, "done": True}, critical=True)
 
             if offline:
                 if folder_path:
@@ -2184,9 +2347,10 @@ class OakCameraService:
 
         with self._inference_lifecycle_lock:
             prev_session_id = self._inference_session_id
-            # Invalidate result queue immediately so WebSocket closes without hanging
             self._inference_watchdog_thread = None
-            self._inference_result_queue = None
+            self._push_inference_event({"status": "stopped", "done": True}, critical=True)
+            with self._inference_sub_lock:
+                self._inference_ws_active = False
             self._inference_session_id = None
             self._inference_offline = False
 
@@ -2230,11 +2394,11 @@ class OakCameraService:
                     break
         return {"status": "stopped"}
 
-    async def get_inference_result(self, timeout: float = 1.0) -> dict | None:
-        if self._inference_result_queue is None:
+    async def get_inference_result(self, queue: asyncio.Queue | None = None, timeout: float = 1.0) -> dict | None:
+        if queue is None:
             return None
         try:
-            return await asyncio.wait_for(self._inference_result_queue.get(), timeout=timeout)
+            return await asyncio.wait_for(queue.get(), timeout=timeout)
         except asyncio.TimeoutError:
             return None
 

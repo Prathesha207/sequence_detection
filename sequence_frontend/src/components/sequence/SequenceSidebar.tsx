@@ -42,6 +42,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
 }) => {
   const stats = useInferenceStore((state) => state.stats);
   const sequenceHistory = useInferenceStore((state) => state.sequenceHistory);
+  const cycleCounts = useInferenceStore((state) => state.cycleCounts);
   const activeModel = useInferenceStore((state) => state.activeModel);
   const availableModels = useInferenceStore((state) => state.availableModels);
   const saveCameraInference = useTrainingStore((state) => state.saveCameraInference);
@@ -72,16 +73,18 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
 
   const isCameraInferenceActive = Boolean(
     isRunning ||
-    framesCount > 0 ||
-    stats.verdict != null ||
-    stats.final ||
-    stats.status === 'processing' ||
-    stats.ml_status === 'INSPECTING' ||
-    stats.ml_status === 'STEP IN PROGRESS' ||
-    stats.ml_status === 'OUT OF ORDER' ||
-    stats.status === 'INSPECTING' ||
-    stats.status === 'STEP IN PROGRESS' ||
-    stats.status === 'OUT OF ORDER'
+    (stats.cycle_state !== 'WAITING' && (
+      framesCount > 0 ||
+      stats.verdict != null ||
+      stats.final ||
+      stats.status === 'processing' ||
+      stats.ml_status === 'INSPECTING' ||
+      stats.ml_status === 'STEP IN PROGRESS' ||
+      stats.ml_status === 'OUT OF ORDER' ||
+      stats.status === 'INSPECTING' ||
+      stats.status === 'STEP IN PROGRESS' ||
+      stats.status === 'OUT OF ORDER'
+    ))
   );
 
   const isInspectionActive = isCameraSource ? isCameraInferenceActive : isVideoLoaded;
@@ -189,11 +192,12 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
   const stepPercent = totalSteps > 0 ? Math.min(100, Math.round((doneCount / totalSteps) * 100)) : 0;
 
   // Live & verdict flags directly from ML
-  const outOfOrderSteps = stepsToRender.filter((s) => s.st === 'ooo');
-  const warningSteps = stepsToRender.filter((s) => s.st === 'warning');
-  const hasAnomaly = verdict === 'ANOMALY' || (verdict !== 'NORMAL' && (isAnomaly || outOfOrderSteps.length > 0));
-  const hasProvisionalWarning = !hasAnomaly && (isOrderWarning || warningSteps.length > 0);
-  const isFinished = stats.status === 'completed' || Boolean(stats.final) || verdict !== null;
+  const isWaitingCycle = cycleState === 'WAITING';
+  const outOfOrderSteps = isWaitingCycle ? [] : stepsToRender.filter((s) => s.st === 'ooo');
+  const warningSteps = isWaitingCycle ? [] : stepsToRender.filter((s) => s.st === 'warning');
+  const hasAnomaly = !isWaitingCycle && (verdict === 'ANOMALY' || (verdict !== 'NORMAL' && (isAnomaly || outOfOrderSteps.length > 0)));
+  const hasProvisionalWarning = !isWaitingCycle && !hasAnomaly && (isOrderWarning || warningSteps.length > 0);
+  const isFinished = !isWaitingCycle && (stats.status === 'completed' || Boolean(stats.final) || verdict !== null);
 
   // Total video playback / inference progress
   const videoProgress = isFinished
@@ -206,6 +210,11 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
   const displayFps = Number(stats.fps || metrics?.fps || 0);
   const rawLatency = stats.latency_ms?.total ?? metrics?.inferenceTimeMs;
   const displayLatency = rawLatency != null && Number.isFinite(Number(rawLatency)) ? Math.round(Number(rawLatency)) : 0;
+
+  const isWaitingSidebar = Boolean(isCameraSource && isRunning && isWaitingCycle);
+  const summaryTotal = cycleCounts?.cycles ?? sequenceHistory.length;
+  const summaryNormal = cycleCounts?.normal ?? sequenceHistory.filter((i) => i.verdict === 'NORMAL').length;
+  const summaryAnomaly = cycleCounts?.anomaly ?? sequenceHistory.filter((i) => i.verdict === 'ANOMALY').length;
 
   const isConnected = Boolean(isCameraConnected);
 
@@ -492,7 +501,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
                   {cycleState}
                 </span>
               )}
-              {mlStatus && mlStatus !== 'IDLE' && (
+              {!isWaitingSidebar && mlStatus && mlStatus !== 'IDLE' && (
                 <span
                   className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wider border shrink-0 ${hasAnomaly
                     ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
@@ -521,14 +530,59 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
               {modelName} · {totalSteps} steps
             </p>
           </div>
-          <div className="font-mono text-xs flex items-baseline gap-1 shrink-0">
-            <span className="text-sm font-extrabold text-[var(--accent-main)]">{doneCount}</span>
-            <span className="text-xs text-[var(--text-muted)] font-normal">of</span>
-            <span className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400">{totalSteps}</span>
-            <span className="text-xs font-bold text-[var(--accent-main)] ml-0.5">({activeBarPercent}%)</span>
-          </div>
+          {!isWaitingSidebar && (
+            <div className="font-mono text-xs flex items-baseline gap-1 shrink-0">
+              <span className="text-sm font-extrabold text-[var(--accent-main)]">{doneCount}</span>
+              <span className="text-xs text-[var(--text-muted)] font-normal">of</span>
+              <span className="text-sm font-extrabold text-emerald-600 dark:text-emerald-400">{totalSteps}</span>
+              <span className="text-xs font-bold text-[var(--accent-main)] ml-0.5">({activeBarPercent}%)</span>
+            </div>
+          )}
         </header>
 
+        {isWaitingSidebar ? (
+          <>
+            {/* Waiting state between cycles: hide step checklist so completed steps are clearly finished */}
+            <div className="my-2.5 px-3 py-4 rounded-xl bg-[var(--bg-card-subtle)]/70 border border-[var(--border-color)] flex flex-col items-center justify-center text-center gap-2 shrink-0">
+              <span className="relative flex h-2.5 w-2.5">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--accent-main)] opacity-75" />
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[var(--accent-main)]" />
+              </span>
+              <p className="text-xs font-semibold text-[var(--text-primary)]">
+                Waiting for next unit on table...
+              </p>
+              <p className="text-[10.5px] text-[var(--text-muted)]">
+                Steps appear automatically once all required parts arrive
+              </p>
+            </div>
+
+            {/* Session Summary Counters (Total / Normal / Anomaly) */}
+            <div className="grid grid-cols-3 gap-1.5 mb-3 shrink-0 text-[11px] font-bold">
+              <div className="px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/70 border border-[var(--border-color)] text-center text-[var(--text-secondary)] tabular-nums">
+                Total: <span className="text-[var(--text-primary)]">{summaryTotal}</span>
+              </div>
+              <div className="px-2 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-center text-emerald-700 dark:text-emerald-300 tabular-nums">
+                Normal: {summaryNormal}
+              </div>
+              <div className="px-2 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-center text-rose-700 dark:text-rose-300 tabular-nums">
+                Anomaly: {summaryAnomaly}
+              </div>
+            </div>
+
+            {/* Compact telemetry while waiting */}
+            <div className="flex items-center justify-between px-2.5 py-1.5 bg-slate-50 dark:bg-slate-900/60 rounded-lg border border-[var(--border-color)] text-[11px] font-mono text-[var(--text-secondary)] mb-1 shrink-0">
+              <div className="flex items-center gap-1">
+                <span className="text-[var(--text-muted)]">FPS:</span>
+                <b className="text-[var(--accent-main)]">{displayFps > 0 ? displayFps.toFixed(1) : '0.0'}</b>
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="text-[var(--text-muted)]">Latency:</span>
+                <b>{displayLatency}ms</b>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
         {/* 2. Compact Total Video Progress Bar in Theme Color */}
         <div className="h-2 w-full bg-slate-100 dark:bg-slate-800 rounded-full my-2 overflow-hidden border border-[var(--border-color)] shrink-0">
           <div
@@ -788,6 +842,8 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
             </div>
           </div>
         </div>
+          </>
+        )}
 
         {/* 7. Continuous Run Sequence History (camera multi-sequence) */}
         {sequenceHistory.length > 0 && (
@@ -802,7 +858,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
                 const isBad = item.verdict === 'ANOMALY' || item.verdict === 'ABORTED';
                 return (
                   <div
-                    key={`${item.sequence_index}-${item.completed_at}`}
+                    key={item.sequence_index}
                     className="flex items-center justify-between gap-2 px-2 py-1 rounded-md bg-[var(--bg-card-subtle)] border border-[var(--border-color)] text-[11px]"
                   >
                     <div className="min-w-0 flex items-center gap-1.5">

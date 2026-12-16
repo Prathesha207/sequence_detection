@@ -1,8 +1,8 @@
 """
-sequence_inference.py - Thin ML bridge for sop_sequence 1.0.20 inference.
+sequence_inference.py - Thin ML bridge for sop_sequence 1.0.21 inference.
 
 Imports only the required wheel methods (`load_model`, `start`, `process_frame`,
-`draw_frame`, `stop`, `draw_final`, `unload_model`) plus workspace model lookup.
+`set_cycle_mode`, `draw_frame`, `stop`, `draw_final`, `unload_model`) plus workspace model lookup.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from sop_sequence.infer import (
     draw_frame as _ml_draw_frame,
     load_model as _ml_load_model,
     process_frame as _ml_process_frame,
+    set_cycle_mode as _ml_set_cycle_mode,
     start as _ml_start,
     stop as _ml_stop,
     unload_model as _ml_unload_model,
@@ -33,6 +34,7 @@ _REQUIRED_INFER_METHODS = (
     "load_model",
     "start",
     "process_frame",
+    "set_cycle_mode",
     "stop",
     "unload_model",
     "draw_frame",
@@ -42,6 +44,7 @@ _INFER_CALLS = {
     "load_model": _ml_load_model,
     "start": _ml_start,
     "process_frame": _ml_process_frame,
+    "set_cycle_mode": _ml_set_cycle_mode,
     "stop": _ml_stop,
     "unload_model": _ml_unload_model,
     "draw_frame": _ml_draw_frame,
@@ -396,9 +399,9 @@ def start_cycle(
         if _mon is None or (want is not None and want != _model_name):
             load(want)
 
-        if cycle_mode is not None:
-            setattr(_mon, "cycle_mode", bool(cycle_mode))
         _ml_start(_mon, session_id)
+        if cycle_mode is not None:
+            _ml_set_cycle_mode(_mon, bool(cycle_mode), auto_next=True)
         _active_session = {"session_id": session_id, "last_activity": time.time()}
         return _mon, str(_model_name), list(_model_info.get("steps") or [])
 
@@ -415,13 +418,26 @@ def draw(frame_bgr: np.ndarray, result: Optional[Dict[str, Any]], boxes: bool = 
     return _ml_draw_frame(frame_bgr, result, boxes=boxes)
 
 
-def stop_cycle(session_id: Optional[str], mon: Any) -> Dict[str, Any]:
+def stop_cycle(session_id: Optional[str], mon: Any, discard: bool = False) -> Dict[str, Any]:
     global _active_session
     try:
-        return _clean(_ml_stop(mon)) if mon is not None else {
-            "verdict": None, "status": "no_frames", "sequence": [], "steps": [],
-            "anomalies": ["no monitor loaded"], "stopped": False,
-        }
+        if mon is None:
+            return {
+                "verdict": None, "status": "no_frames", "sequence": [], "steps": [],
+                "anomalies": ["no monitor loaded"], "stopped": False,
+            }
+        if discard:
+            # Drop idle/waiting frame buffer cleanly without running slow end-of-cycle verification.
+            with _state_lock:
+                try:
+                    _ml_start(mon, "_discard")
+                except Exception:
+                    pass
+            return {
+                "verdict": None, "status": "discarded", "sequence": [], "steps": [],
+                "anomalies": [], "stopped": True,
+            }
+        return _clean(_ml_stop(mon))
     finally:
         with _state_lock:
             if _active_session is not None and (session_id is None or _active_session["session_id"] == session_id):

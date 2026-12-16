@@ -9,6 +9,7 @@ and pushes MJPEG preview frames + exact ML stats.
 
 import asyncio
 import concurrent.futures
+import copy
 import json
 import math
 import os
@@ -31,6 +32,7 @@ logger = setup_logger("video-inference")
 class VideoInferenceService:
     def __init__(self):
         self.sessions: Dict[str, Dict[str, Any]] = {}
+        self._stats_lock = threading.RLock()
         self._gpu_lock = asyncio.Lock()
         self._ml_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self._io_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
@@ -152,8 +154,9 @@ class VideoInferenceService:
         return session_id
 
     def get_status(self, session_id: str) -> Optional[Dict[str, Any]]:
-        session = self.sessions.get(session_id)
-        return session["stats"] if session else None
+        with self._stats_lock:
+            session = self.sessions.get(session_id)
+            return copy.deepcopy(session["stats"]) if session else None
 
     async def get_stream_generator(self, session_id: str):
         session = self.sessions.get(session_id)
@@ -310,8 +313,9 @@ class VideoInferenceService:
             "anomalies": [],
             "final": False,
         }
-        old.clear()
-        old.update(fresh)
+        with self._stats_lock:
+            old.clear()
+            old.update(fresh)
 
     async def process_video_task(self, session_id: str, temp_file_path: str,
                                  original_filename: Optional[str] = None,
@@ -496,22 +500,23 @@ class VideoInferenceService:
 
                             frame_stats = dict(res)
                             ml_frame_status = frame_stats.pop("status", None)
-                            session["stats"].update(frame_stats)
-                            session["stats"].update({
-                                "status": "processing",
-                                "session_status": "processing",
-                                "ml_status": ml_frame_status,
-                                "steps": initial_steps,
-                                "original_filename": session.get("original_filename"),
-                                "total_frames": max(total_frames, frame_idx),
-                                "frame": frame_idx,
-                                "progress": round(progress, 1),
-                                "video_width": w_f,
-                                "video_height": h_f,
-                                "output_dir": session_dir,
-                                "results_json_path": results_json_path,
-                                "output_file": output_path,
-                            })
+                            with self._stats_lock:
+                                session["stats"].update(frame_stats)
+                                session["stats"].update({
+                                    "status": "processing",
+                                    "session_status": "processing",
+                                    "ml_status": ml_frame_status,
+                                    "steps": initial_steps,
+                                    "original_filename": session.get("original_filename"),
+                                    "total_frames": max(total_frames, frame_idx),
+                                    "frame": frame_idx,
+                                    "progress": round(progress, 1),
+                                    "video_width": w_f,
+                                    "video_height": h_f,
+                                    "output_dir": session_dir,
+                                    "results_json_path": results_json_path,
+                                    "output_file": output_path,
+                                })
 
                             if frame_idx % 50 == 0:
                                 logger.info(
@@ -541,12 +546,13 @@ class VideoInferenceService:
                 if eof and frame_idx > 0:
                     final_stats = dict(final)
                     final_stats.pop("status", None)
-                    session["stats"].update(final_stats)
-                    session["stats"]["ml_status"] = final_stats.get("verdict")
-                    session["stats"]["final"] = True
-                    session["stats"]["order_done"] = list(final_stats.get("sequence") or [])
-                    session["stats"]["steps_done"] = len(session["stats"]["order_done"])
-                    session["stats"]["steps_total"] = len(final_stats.get("steps") or session["stats"].get("steps") or [])
+                    with self._stats_lock:
+                        session["stats"].update(final_stats)
+                        session["stats"]["ml_status"] = final_stats.get("verdict")
+                        session["stats"]["final"] = True
+                        session["stats"]["order_done"] = list(final_stats.get("sequence") or [])
+                        session["stats"]["steps_done"] = len(session["stats"]["order_done"])
+                        session["stats"]["steps_total"] = len(final_stats.get("steps") or session["stats"].get("steps") or [])
                     logger.info(
                         f"Session {session_id}: verdict {final_stats.get('verdict')} "
                         f"sequence {final_stats.get('sequence')}"
@@ -566,23 +572,24 @@ class VideoInferenceService:
                         except Exception as card_err:
                             logger.warning(f"Could not append the verdict card: {card_err}")
 
-                if eof and current:
-                    session["status"] = "completed"
-                    session["stats"]["status"] = "completed"
-                    session["stats"]["session_status"] = "completed"
-                    session["stats"]["progress"] = 100.0
-                    if frame_idx > 0:
-                        session["stats"]["total_frames"] = frame_idx
-                        session["stats"]["frame"] = frame_idx
-                elif (session["stop_event"].is_set() or bool(final and final.get("stopped"))) and current:
-                    session["status"] = "stopped"
-                    session["stats"]["status"] = "stopped"
-                    session["stats"]["session_status"] = "stopped"
-                elif current:
-                    session["status"] = "completed"
-                    session["stats"]["status"] = "completed"
-                    session["stats"]["session_status"] = "completed"
-                    session["stats"]["progress"] = 100.0
+                with self._stats_lock:
+                    if eof and current:
+                        session["status"] = "completed"
+                        session["stats"]["status"] = "completed"
+                        session["stats"]["session_status"] = "completed"
+                        session["stats"]["progress"] = 100.0
+                        if frame_idx > 0:
+                            session["stats"]["total_frames"] = frame_idx
+                            session["stats"]["frame"] = frame_idx
+                    elif (session["stop_event"].is_set() or bool(final and final.get("stopped"))) and current:
+                        session["status"] = "stopped"
+                        session["stats"]["status"] = "stopped"
+                        session["stats"]["session_status"] = "stopped"
+                    elif current:
+                        session["status"] = "completed"
+                        session["stats"]["status"] = "completed"
+                        session["stats"]["session_status"] = "completed"
+                        session["stats"]["progress"] = 100.0
 
                 last_bytes = session.get("last_frame_bytes")
                 if last_bytes and session_dir and os.path.isdir(session_dir):
@@ -592,9 +599,11 @@ class VideoInferenceService:
                     except Exception as e:
                         logger.warning(f"Could not persist last_frame.jpg for session {session_id}: {e}")
 
+                with self._stats_lock:
+                    stats_snapshot = copy.deepcopy(session["stats"])
                 try:
                     with open(results_json_path, "w", encoding="utf-8") as f:
-                        json.dump(session["stats"], f, indent=2, default=str)
+                        json.dump(stats_snapshot, f, indent=2, default=str)
                 except Exception as e:
                     logger.warning(f"Could not write results.json for session {session_id}: {e}")
 

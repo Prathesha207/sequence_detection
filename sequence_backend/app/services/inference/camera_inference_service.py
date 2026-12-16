@@ -67,6 +67,7 @@ def _get_or_create_session(
             "frames_processed": 0,
             "original_filename": original_filename,
             "last_active": time.time(),
+            "t_origin": None,
             "inference_claimed": True,
             "inference_lock": threading.Lock(),
             "last_stats": None,
@@ -106,6 +107,7 @@ def run_inference(
     model_name: Optional[str] = None,
     t: Optional[float] = None,
     cycle_mode: Optional[bool] = None,
+    draw_annotated: bool = True,
     **_kw,
 ) -> Tuple[Dict[str, Any], Any]:
     """Process one live BGR camera frame -> (stats, annotated_frame)."""
@@ -124,7 +126,16 @@ def run_inference(
 
     try:
         with session["inference_lock"]:
-            res = seqinf.process(session["mon"], frame, t=t)
+            # Pass continuous monotonic session elapsed time instead of t=None so ML's
+            # _cycle_restart() (_reset() -> replay ring timestamps) cannot reset _wall0
+            # out from under replayed _t0 and clamp ts - _t0 to 0.0 (ZeroDivisionError).
+            frame_t = t
+            if frame_t is None:
+                now_m = time.monotonic()
+                if session.get("t_origin") is None:
+                    session["t_origin"] = now_m
+                frame_t = max(0.0, now_m - float(session["t_origin"]))
+            res = seqinf.process(session["mon"], frame, t=frame_t)
     except Exception as e:
         logger.error(f"Error in sequence inference for session {session_id}: {e}", exc_info=True)
         return _control_stats(session_id, "error", error=str(e),
@@ -132,10 +143,13 @@ def run_inference(
 
     session["frames_processed"] = int(res.get("frame") or (session["frames_processed"] + 1))
 
-    try:
-        annotated_frame = seqinf.draw(frame, res)
-    except Exception as draw_err:
-        logger.warning(f"Sequence draw failed on camera frame {session['frames_processed']}: {draw_err}")
+    if draw_annotated:
+        try:
+            annotated_frame = seqinf.draw(frame, res)
+        except Exception as draw_err:
+            logger.warning(f"Sequence draw failed on camera frame {session['frames_processed']}: {draw_err}")
+            annotated_frame = frame
+    else:
         annotated_frame = frame
 
     H, W = frame.shape[:2]
@@ -181,27 +195,24 @@ def finish_session(session_id: str) -> Optional[Dict[str, Any]]:
     return session["last_stats"]
 
 
-def complete_and_restart_cycle(session_id: str) -> Optional[Dict[str, Any]]:
-    """Finalize the current continuous sequence and immediately arm ML for the next sequence."""
+def reset_cycle_telemetry(session_id: str) -> None:
+    """Reset per-cycle wrapper telemetry after ML 1.0.21 auto_next starts the next cycle."""
     session = _sessions.get(session_id)
     if not session:
-        return None
+        return
     with session["inference_lock"]:
-        verdict = seqinf.stop_cycle(session_id, session.get("mon"))
-        mon, active_model, steps = seqinf.start_cycle(
-            session_id, model_name=session.get("model_name"), cycle_mode=True
-        )
-        session["mon"] = mon
-        session["model_name"] = active_model
-        session["steps"] = steps
         session["frames_processed"] = 0
         session["final"] = None
         session["last_stats"] = None
         session["last_active"] = time.time()
-        logger.info(
-            f"Continuous sequence finalized ({verdict.get('verdict')}) — re-armed session {session_id}"
-        )
-        return verdict
+
+
+def render_annotated_frame(frame_bgr: Any, result: Optional[Dict[str, Any]]) -> Any:
+    """Render ML HUD/box overlay onto frame_bgr on demand (used for preroll buffer on save)."""
+    try:
+        return seqinf.draw(frame_bgr, result)
+    except Exception:
+        return frame_bgr
 
 
 def render_verdict_card(frame_bgr: Any, verdict: Optional[Dict[str, Any]]) -> Optional[Any]:
@@ -222,7 +233,7 @@ def get_session_status(session_id: str) -> Optional[Dict[str, Any]]:
     return stats
 
 
-def clear_session(session_id: str) -> None:
+def clear_session(session_id: str, discard_unfinished: bool = False) -> None:
     with _sessions_lock:
         session = _sessions.pop(session_id, None)
     if session:
@@ -230,7 +241,7 @@ def clear_session(session_id: str) -> None:
         try:
             with lock:
                 if not session.get("closed") and session.get("mon") is not None:
-                    seqinf.stop_cycle(session_id, session["mon"])
+                    seqinf.stop_cycle(session_id, session["mon"], discard=discard_unfinished)
                     session["closed"] = True
         finally:
             if session.pop("inference_claimed", False):
