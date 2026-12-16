@@ -40,6 +40,17 @@ _bundled_torch_hub = resource_path(os.path.join("app", "ml", "torch_hub"))
 if os.path.exists(_bundled_torch_hub):
     os.environ["TORCH_HOME"] = _bundled_torch_hub
 
+# Register bundled PyTorch CUDA DLL directory before importing torch/cv2 in frozen builds
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    _torch_lib = os.path.join(sys._MEIPASS, "torch", "lib")
+    if os.path.exists(_torch_lib):
+        os.environ["PATH"] = _torch_lib + os.pathsep + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(_torch_lib)
+            except Exception:
+                pass
+
 # -------------------------------------------------------------------------
 # CRITICAL FIX FOR PYINSTALLER + PYTORCH DEADLOCKS
 # -------------------------------------------------------------------------
