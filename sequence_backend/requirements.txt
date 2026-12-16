@@ -45,7 +45,8 @@ accelerate==1.15.0
 bitsandbytes==0.50.2
 qwen-vl-utils==0.0.14
 av==17.1.0
-mediapipe==0.10.35
+mediapipe==0.10.35; platform_machine != "aarch64" and platform_machine != "arm64"
+mediapipe>=0.10.30; platform_machine == "aarch64" or platform_machine == "arm64"
 numpy==2.2.6
 scipy==1.15.3
 scikit-learn==1.7.1

@@ -1,0 +1,2 @@
+sequence_backend/app/ml/whl/*.whl filter=lfs diff=lfs merge=lfs -text
+sequence_backend/app/ml/train_model/*.pt filter=lfs diff=lfs merge=lfs -text

@@ -66,9 +66,11 @@ fi
 if [[ "$SOP_OK" -ne 1 ]]; then
   if [[ -n "$WHL_FILE" && -f "$WHL_FILE" ]]; then
     echo "Installing $(basename "$WHL_FILE")..."
-    "$VENV_PYTHON" -m pip install --quiet --no-deps --force-reinstall --no-cache-dir "$WHL_FILE" 2>/dev/null || true
-  else
-    echo "WARNING: sop_sequence wheel not found in app/ml/whl."
+    "$VENV_PYTHON" -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL_FILE"
+  elif ! "$VENV_PYTHON" -c "import sop_sequence; from sop_sequence import infer, train" 2>/dev/null; then
+    echo "ERROR: sop_sequence is not installed and no sop_sequence-*.whl was found in $BACKEND_DIR/app/ml/whl/."
+    echo "Because *.whl files are gitignored, copy sop_sequence-*.whl into sequence_backend/app/ml/whl/ and run ./setup.sh."
+    exit 1
   fi
 fi
 

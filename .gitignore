@@ -77,8 +77,10 @@ vision_ai.db*
 # ML Weights, Wheels, Binaries & Archives
 # =========================================================
 *.whl
+!sequence_backend/app/ml/whl/*.whl
 *.pt
 !sequence_backend/app/ml/model/best.pt
+!sequence_backend/app/ml/train_model/*.pt
 *.pth
 *.onnx
 *.h5
