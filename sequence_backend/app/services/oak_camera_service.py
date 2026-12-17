@@ -1738,6 +1738,8 @@ class OakCameraService:
                     result["total_videos"] = self._total_videos
                     result["video_name"] = self._current_video_name
                     result["_raw_frame"] = frame
+                else:
+                    result["_raw_frame"] = raw_ml_frame
 
                 if recording_active and recorder is not None:
                     recorder.write(raw_ml_frame, annotated_frame)

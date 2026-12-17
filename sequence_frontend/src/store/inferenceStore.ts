@@ -194,7 +194,7 @@ export const useInferenceStore = create<InferenceStoreState>((set) => ({
     },
   })),
   replaceStats: (stats) => set({ stats }),
-  resetStats: () => set({ stats: initialStats }),
+  resetStats: () => set({ stats: initialStats, canvasVerdict: null }),
   addCompletedSequence: (entry) => set((state) => {
     const rest = state.sequenceHistory.filter((item) => item.sequence_index !== entry.sequence_index);
     return {

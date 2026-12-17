@@ -292,6 +292,17 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     ? `${getApiBaseUrl()}/video/last_frame/${videoSessionId}?t=${streamCacheBuster}`
     : undefined;
   const effectiveBackdrop = activeLastFrame || fallbackLastFrameUrl;
+  const showSyncedLiveMlFrame =
+    isCameraSource && !hasCameraRecording && isRunning && feedMode !== 'raw' && Boolean(lastCameraFrame);
+
+  // Refresh MJPEG stream URL when returning from ML-synced live frames back to 30 FPS preview
+  const prevShowSyncedRef = useRef(false);
+  useEffect(() => {
+    if (prevShowSyncedRef.current && !showSyncedLiveMlFrame && isCameraSource && !hasCameraRecording && isStreaming) {
+      setStreamCacheBuster(Date.now());
+    }
+    prevShowSyncedRef.current = showSyncedLiveMlFrame;
+  }, [showSyncedLiveMlFrame, isCameraSource, hasCameraRecording, isStreaming]);
 
   const captureFrame = useCallback(() => {
     const img = cameraImgRef.current;
@@ -428,11 +439,16 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
       {(hasActiveVideo || hasCameraRecording || (isCameraSource && isCameraConnected && isStreaming)) && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-auto bg-black">
           <div className="relative shrink-0" style={fittedRect} onClick={handleCanvasClick}>
-            {/* BACKDROP: Cached or stopped frame rendered as a reliable persistent background */}
+            {/* BACKDROP: Cached, stopped, or 1-to-1 ML-matched frame */}
             {effectiveBackdrop && (
               <img
                 src={effectiveBackdrop}
                 className="absolute inset-0 z-0 h-full w-full pointer-events-none rounded bg-black object-contain"
+                style={{
+                  filter: isCameraSource && !hasCameraRecording && cameraConfig
+                    ? `brightness(${Math.max(0.2, 1 + ((cameraConfig.brightness ?? 0) / 100))}) contrast(${Math.max(0.2, (cameraConfig.contrast ?? 50) / 50)})`
+                    : undefined
+                }}
                 alt=""
                 onLoad={(e) => {
                   const tgt = e.target as HTMLImageElement;
@@ -445,8 +461,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
               />
             )}
 
-            {/* STREAM VIEWPORT: If backend session is active (video or camera), render via <img> to support MJPEG streaming */}
-            {(videoSessionId || cameraRecordSessionId || isCameraSource) ? (
+            {/* STREAM VIEWPORT: 30 FPS MJPEG preview when idle or in raw mode; hidden during live camera inference so exact ML frame matches boxes 1-to-1 */}
+            {(videoSessionId || cameraRecordSessionId || (isCameraSource && !showSyncedLiveMlFrame)) ? (
               <img
                 ref={cameraImgRef}
                 crossOrigin="anonymous"
@@ -589,7 +605,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         </div>
       )}
 
-      {!isOverlayShowing && isCameraSource && !hasCameraRecording && canvasVerdict && (
+      {!isOverlayShowing && isRunning && isCameraSource && !hasCameraRecording && canvasVerdict && (
         <CanvasVerdictOverlay
           data={canvasVerdict}
           onClose={() => setCanvasVerdict(null)}
