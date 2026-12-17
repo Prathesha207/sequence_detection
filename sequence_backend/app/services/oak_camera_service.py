@@ -1784,7 +1784,7 @@ class OakCameraService:
 
                     saved_dir = None
                     if save_enabled and recorder is not None:
-                        if cycle_state == "COMPLETED" and last_annotated is not None:
+                        if last_annotated is not None and verdict.get("verdict") is not None:
                             card = render_verdict_card(last_annotated, verdict)
                             if card is not None:
                                 recorder.append_card(card, duration_s=2.0)
@@ -1842,6 +1842,14 @@ class OakCameraService:
                     final_verdict = finish_session(session_id)
                 except Exception:
                     pass
+                if (
+                    last_annotated is not None
+                    and isinstance(final_verdict, dict)
+                    and final_verdict.get("verdict") is not None
+                ):
+                    card = render_verdict_card(last_annotated, final_verdict)
+                    if card is not None:
+                        recorder.append_card(card, duration_s=2.0)
                 end_status = str((final_verdict or {}).get("verdict") or "STOPPED").upper()
                 recorder.stop(final_status=end_status, verdict=final_verdict)
             try:
