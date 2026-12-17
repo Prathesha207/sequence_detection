@@ -11,6 +11,8 @@ import json
 import logging
 import math
 import os
+import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -127,6 +129,85 @@ def _read_saved_workspace_from_db() -> Optional[Path]:
     return None
 
 
+def _is_writable_dir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".sop_write_test"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _default_writable_home() -> Path:
+    try:
+        from app.core.app_paths import APP_DIR
+        cand = (APP_DIR / "sop_workspace").resolve()
+        if _is_writable_dir(cand):
+            return cand
+    except Exception:
+        pass
+    home_cand = (Path.home() / "SOP_Inference").resolve()
+    if _is_writable_dir(home_cand):
+        return home_cand
+    tmp_cand = (Path(tempfile.gettempdir()) / "sop_workspace").resolve()
+    tmp_cand.mkdir(parents=True, exist_ok=True)
+    return tmp_cand
+
+
+def _sync_readonly_package_to_writable(src_root: Path, dst_home: Path, model_name: str) -> Path:
+    """Copy read-only bundled model/weights into writable workspace so sop_sequence can write specs/ & outputs/."""
+    (dst_home / "trained").mkdir(parents=True, exist_ok=True)
+    (dst_home / "weights").mkdir(parents=True, exist_ok=True)
+    (dst_home / "specs").mkdir(parents=True, exist_ok=True)
+    (dst_home / "outputs").mkdir(parents=True, exist_ok=True)
+
+    src_model = src_root / "trained" / model_name
+    dst_model = dst_home / "trained" / model_name
+    if src_model.is_dir() and not (
+        (dst_model / "model.json").is_file() and (dst_model / "temporal.pt").is_file()
+    ):
+        shutil.copytree(src_model, dst_model, dirs_exist_ok=True)
+
+    src_active = src_root / "trained" / "active_model.txt"
+    dst_active = dst_home / "trained" / "active_model.txt"
+    if src_active.is_file() and not dst_active.is_file():
+        shutil.copy2(src_active, dst_active)
+
+    src_weights = src_root / "weights"
+    if src_weights.is_dir():
+        for src_file in src_weights.rglob("*"):
+            if not src_file.is_file():
+                continue
+            rel = src_file.relative_to(src_weights)
+            dst_file = dst_home / "weights" / rel
+            if not dst_file.is_file():
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+
+    src_mj = src_root / "models.json"
+    dst_mj = dst_home / "models.json"
+    if src_mj.is_file():
+        try:
+            src_entries = json.loads(src_mj.read_text(encoding="utf-8"))
+            dst_entries = json.loads(dst_mj.read_text(encoding="utf-8")) if dst_mj.is_file() else []
+            by_name = {e["name"]: e for e in dst_entries if isinstance(e, dict) and e.get("name")}
+            ordered = [e["name"] for e in dst_entries if isinstance(e, dict) and e.get("name")]
+            for entry in src_entries:
+                if isinstance(entry, dict) and entry.get("name"):
+                    ename = entry["name"]
+                    if ename not in by_name:
+                        ordered.append(ename)
+                        by_name[ename] = entry
+            dst_mj.write_text(json.dumps([by_name[n] for n in ordered], indent=1), encoding="utf-8")
+        except Exception:
+            if not dst_mj.is_file():
+                shutil.copy2(src_mj, dst_mj)
+
+    return dst_home
+
+
 def prepare_environment() -> Dict[str, Any]:
     global _env_info
     with _env_lock:
@@ -134,13 +215,18 @@ def prepare_environment() -> Dict[str, Any]:
             return _env_info
         saved_ws = None if _config.data_home else _read_saved_workspace_from_db()
         explicit = _config.data_home or (str(saved_ws) if saved_ws else None) or os.environ.get("SOP_MONITOR_HOME")
-        home = Path(explicit).expanduser().resolve() if explicit else (
-            _find_wheel_data_dir() or (Path.home() / "SOP_Inference").resolve()
-        )
-        try:
-            home.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            pass
+        home: Optional[Path] = None
+        if explicit:
+            cand = Path(explicit).expanduser().resolve()
+            if _is_writable_dir(cand):
+                home = cand
+        if home is None:
+            wheel_dir = _find_wheel_data_dir()
+            if wheel_dir is not None and _is_writable_dir(wheel_dir):
+                home = wheel_dir
+        if home is None:
+            home = _default_writable_home()
+        os.environ["SOP_MONITOR_HOME"] = str(home)
         _env_info = {"home": str(home)}
         logger.info(f"[SEQ] Workspace home: {home}")
         return _env_info
@@ -331,6 +417,10 @@ def load(model_name: Optional[str] = None, force: bool = False) -> Dict[str, Any
         if not pre["ok"]:
             raise SequenceModelError(f"Model '{name}' cannot be loaded: " + ", ".join(pre["problems"]))
         model_root, model_source = _resolve_model_root(name, workspace_home)
+        if not _is_writable_dir(model_root):
+            writable_target = workspace_home if _is_writable_dir(workspace_home) else _default_writable_home()
+            logger.info(f"[SEQ] Read-only model root '{model_root}' -> syncing to writable '{writable_target}'")
+            model_root = _sync_readonly_package_to_writable(model_root, writable_target, name)
         unload()
 
         t0 = time.time()
