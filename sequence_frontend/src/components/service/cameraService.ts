@@ -4,6 +4,8 @@ export interface CameraData {
   id?: number;
   name?: string;
   ip_address?: string;
+  connection_type?: 'usb' | 'ip';
+  hardware_id?: string;
   resolution?: string;
   fps?: number;
   rotation_angle?: number;

@@ -47,9 +47,13 @@ export const CameraOfflineCard: React.FC<CameraOfflineCardProps> = ({
   return (
     <div 
       onClick={onCanvasClick}
-      className="absolute inset-0 w-full h-full flex flex-col items-center justify-center text-center p-6 rounded-3xl z-10"
+      className="absolute inset-0 w-full h-full p-2.5 sm:p-3.5 rounded-3xl z-10 flex flex-col items-center justify-center"
       style={{ backgroundColor: 'var(--bg-card)' }}
     >
+      <div
+        className="w-full h-full rounded-[14px] border-2 border-dashed border-[var(--border-color)] flex flex-col items-center justify-center text-center p-4 sm:p-6 overflow-y-auto hidden-scrollbar"
+        style={{ backgroundColor: 'var(--bg-card)' }}
+      >
       {/* Standalone Icon matching Image 1 style - NO box */}
       <div className="text-[var(--status-anomaly-text)] mb-2 sm:mb-3 shrink-0">
         <CameraOff className="w-10 h-10 sm:w-12 sm:h-12 lg:w-14 lg:h-14 stroke-[1.75]" />
@@ -121,6 +125,7 @@ export const CameraOfflineCard: React.FC<CameraOfflineCardProps> = ({
           <Video className="w-3.5 h-3.5" />
           <span>Switch to Video Mode</span>
         </button>
+      </div>
       </div>
     </div>
   );

@@ -116,6 +116,8 @@ export interface CameraConfig {
   connected: boolean;
   connectionQuality: 'Excellent' | 'Good' | 'Fair' | 'Poor';
   ipAddress: string;
+  connectionType?: 'usb' | 'ip';
+  hardwareId?: string;
 }
 
 export interface ProcessStep {

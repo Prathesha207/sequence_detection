@@ -14,6 +14,7 @@ import { VideoUploadCard } from './canvas/VideoUploadCard';
 import { CameraOfflineCard } from './canvas/CameraOfflineCard';
 import { CameraStandbyCard } from './canvas/CameraStandbyCard';
 import { CameraLeftToolbar } from './canvas/CameraLeftToolbar';
+import { CanvasSourceMenu } from './canvas/CanvasSourceMenu';
 import { TopToolbar } from './canvas/TopToolbar';
 import { StatusBar } from './canvas/StatusBar';
 import { LoadingOverlay } from './canvas/LoadingOverlay';
@@ -77,6 +78,10 @@ interface DetectionCanvasProps {
   cameraError?: string | null;
   cameraConfig?: CameraConfig;
   onOpenCameraSettings?: () => void;
+  appMode?: 'inference' | 'training';
+  onModeChange?: (mode: 'inference' | 'training') => void;
+  onToggleStream?: () => void;
+  onDisconnectCamera?: () => void;
 }
 
 export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
@@ -131,6 +136,10 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   cameraError,
   cameraConfig,
   onOpenCameraSettings,
+  appMode = 'inference',
+  onModeChange,
+  onToggleStream,
+  onDisconnectCamera,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -444,11 +453,6 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
               <img
                 src={effectiveBackdrop}
                 className="absolute inset-0 z-0 h-full w-full pointer-events-none rounded bg-black object-contain"
-                style={{
-                  filter: isCameraSource && !hasCameraRecording && cameraConfig
-                    ? `brightness(${Math.max(0.2, 1 + ((cameraConfig.brightness ?? 0) / 100))}) contrast(${Math.max(0.2, (cameraConfig.contrast ?? 50) / 50)})`
-                    : undefined
-                }}
                 alt=""
                 onLoad={(e) => {
                   const tgt = e.target as HTMLImageElement;
@@ -477,11 +481,6 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
                 }
                 className={`absolute inset-0 z-0 h-full w-full pointer-events-none rounded bg-black object-contain ${streamError && effectiveBackdrop ? 'opacity-0' : 'opacity-100'
                   }`}
-                style={{
-                  filter: isCameraSource && !hasCameraRecording && cameraConfig
-                    ? `brightness(${Math.max(0.2, 1 + ((cameraConfig.brightness ?? 0) / 100))}) contrast(${Math.max(0.2, (cameraConfig.contrast ?? 50) / 50)})`
-                    : undefined
-                }}
                 alt=""
                 onLoad={(e) => {
                   const tgt = e.target as HTMLImageElement;
@@ -576,18 +575,46 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         />
       )}
 
-      {/* Left-Side Vertical Camera Toolbar (Stream / Record / Start Inference / Stop Stream) */}
-      {!isOverlayShowing && isCameraSource && isCameraConnected && isStreaming && !hasCameraRecording && !isRunning && (
+      {/* Top-Right Status Pill + 3-Dot Source Menu */}
+      {!isOverlayShowing && (
+        <CanvasSourceMenu
+          isCameraSource={isCameraSource}
+          isCameraConnected={isCameraConnected}
+          isStreaming={isStreaming}
+          resolution={cameraConfig?.resolution || '1920x1080'}
+          isFullscreen={isFullscreen}
+          hasActiveVideo={hasActiveVideo}
+          isRunning={isRunning}
+          onToggleFullscreen={toggleFullscreen}
+          onSwitchToOfflineVideo={() => onRequestSwitchMode?.('uploaded-video')}
+          onSwitchToLiveCamera={() => onRequestSwitchMode?.('oak-camera')}
+          onConnectCamera={onOpenCameraSettings}
+          onDisconnectCamera={onDisconnectCamera}
+          onOpenCameraSettings={onOpenCameraSettings}
+          onClearVideo={onClearCustomVideo}
+        />
+      )}
+
+      {/* Left-Side Vertical Toolbar:
+          - Camera mode: single Stream toggle + Record + Inference + Training
+          - Offline Video mode: Inference + Training only */}
+      {!isOverlayShowing && (
         <CameraLeftToolbar
+          variant={isCameraSource && isCameraConnected && !hasCameraRecording ? 'camera' : 'video'}
+          appMode={appMode}
+          onModeChange={onModeChange}
           isStreaming={isStreaming}
           isRecording={isRecording}
           isSavingRecording={isSavingRecording}
           recordingDuration={recordingDuration}
+          isRunning={isRunning}
           isStartingInference={isStarting}
+          onToggleStream={onToggleStream}
           onStartStream={onStartStream}
           onStopStream={onStopStream}
           onToggleRecording={onToggleRecording}
           onStartInference={onToggleRunning}
+          onStopInference={onStopInference || onToggleRunning}
           recordTooltip="Record Camera Stream"
         />
       )}
@@ -605,7 +632,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         </div>
       )}
 
-      {!isOverlayShowing && isRunning && isCameraSource && !hasCameraRecording && canvasVerdict && (
+      {!isOverlayShowing && canvasVerdict && (!isCameraSource || hasCameraRecording || isRunning) && (
         <CanvasVerdictOverlay
           data={canvasVerdict}
           onClose={() => setCanvasVerdict(null)}

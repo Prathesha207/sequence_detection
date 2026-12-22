@@ -11,6 +11,8 @@ class Camera(Base):
     name = Column(String(100), nullable=False)
 
     ip_address = Column(String(255), nullable=True)
+    connection_type = Column(String(20), nullable=True)  # "usb" | "ip"
+    hardware_id = Column(String(64), nullable=True)  # DepthAI deviceId / MXID
 
     # New Fields
     resolution = Column(String(50), nullable=True)  

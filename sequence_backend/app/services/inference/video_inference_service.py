@@ -376,6 +376,7 @@ class VideoInferenceService:
 
             cap = None
             out_writer = None
+            out_size = None
             final = None
             last_annotated = None
             frame_idx = 0
@@ -474,8 +475,12 @@ class VideoInferenceService:
                             if frame_idx > total_frames:
                                 total_frames = frame_idx
 
+                            ann_h, ann_w = ann_bgr.shape[:2]
                             if out_writer is None:
-                                out_writer = cv2.VideoWriter(output_path, fourcc, video_fps, (w_f, h_f))
+                                out_size = (ann_w, ann_h)
+                                out_writer = cv2.VideoWriter(output_path, fourcc, video_fps, out_size)
+                            if (ann_w, ann_h) != out_size:
+                                ann_bgr = cv2.resize(ann_bgr, out_size)
                             out_writer.write(ann_bgr)
                             last_annotated = ann_bgr
 

@@ -606,7 +606,7 @@ export const SequenceSidebar: React.FC<SequenceSidebarProps> = ({
           </div>
           <div className="flex items-center gap-1">
             <span className="text-[var(--text-muted)]">Frames:</span>
-            <b>#{framesCount}</b>
+            <b>#{framesCount}{totalFrames > 0 ? ` / ${totalFrames}` : ''}</b>
           </div>
         </div>
 

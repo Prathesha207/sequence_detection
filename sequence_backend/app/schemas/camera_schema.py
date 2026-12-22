@@ -6,6 +6,8 @@ from typing import Optional, Literal
 class CameraBase(BaseModel):
     name: str
     ip_address: Optional[str] = None
+    connection_type: Optional[Literal["usb", "ip"]] = None
+    hardware_id: Optional[str] = None
 
     resolution: Optional[str] = None
     fps: int = Field(default=30, ge=5, le=60)
@@ -42,6 +44,8 @@ class CameraCreate(CameraBase):
 class CameraUpdate(BaseModel):
     name: Optional[str] = None
     ip_address: Optional[str] = None
+    connection_type: Optional[Literal["usb", "ip"]] = None
+    hardware_id: Optional[str] = None
     resolution: Optional[str] = None
     fps: Optional[int] = Field(default=None, ge=5, le=60)
     rotation_angle: Optional[int] = Field(default=None, ge=0, le=360)

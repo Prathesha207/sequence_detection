@@ -37,7 +37,7 @@ export const VideoUploadCard: React.FC<VideoUploadCardProps> = ({
         <p className="text-xs sm:text-sm lg:text-base text-[var(--text-secondary)] max-w-md mb-4 sm:mb-6 shrink-0 leading-relaxed">
           {subtitle ?? (
             <>
-              Click <span className="font-bold text-[var(--accent-main)]">START INFERENCE</span> above to choose a model, or click here to upload a video.
+              Choose a model from the sidebar, or click here to upload a video.
             </>
           )}
         </p>

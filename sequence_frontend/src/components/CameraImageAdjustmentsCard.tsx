@@ -34,7 +34,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
 
   const [exposure, setExposure] = useState<number>(() => normalizeExposureMs(config?.exposure, 16));
   const [gain, setGain] = useState<number>(config?.gain ?? 400);
-  const [focus, setFocus] = useState<number>((typeof config?.focus === 'number' && config.focus > 0) ? config.focus : 120);
+  const [focus, setFocus] = useState<number>((typeof config?.focus === 'number' && config.focus >= 0) ? config.focus : 120);
   const [brightness, setBrightness] = useState<number>(config?.brightness ?? 0);
   const [contrast, setContrast] = useState<number>(config?.contrast ?? 50);
   const [syncStatus, setSyncStatus] = useState<'synced' | 'adjusting'>('synced');
@@ -69,17 +69,22 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
     };
   }, []);
 
-  // Sync internal state when external config loads or changes
+  // Sync internal state when external DB config loads or camera changes
   useEffect(() => {
     if (config) {
       if (typeof config.exposure === 'number') setExposure(normalizeExposureMs(config.exposure, 16));
       if (typeof config.gain === 'number') setGain(config.gain);
-      if (typeof config.focus === 'number') setFocus(config.focus > 0 ? config.focus : 120);
+      if (typeof config.focus === 'number') setFocus(config.focus >= 0 ? config.focus : 120);
       if (typeof config.brightness === 'number') setBrightness(config.brightness);
       if (typeof config.contrast === 'number') setContrast(config.contrast);
       if (config.controlMode) setMode(config.controlMode);
     }
   }, [config?.id, config?.exposure, config?.gain, config?.focus, config?.brightness, config?.contrast, config?.controlMode]);
+
+  useEffect(() => {
+    setHasUnsavedChanges(false);
+    setJustSaved(false);
+  }, [config?.id]);
 
   // Actual network dispatch with in-flight queuing
   const dispatchToBackend = useCallback(async (payload: any) => {
@@ -180,11 +185,19 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
 
       setSyncStatus('adjusting');
       try {
-        await cameraService.resetCameraControls();
+        await cameraService.updateLiveControls(cameraId || config?.id, {
+          control_mode: 'auto',
+          exposure: defaultExp,
+          gain: defaultGain,
+          focus: defaultFocus,
+          brightness: defaultB,
+          contrast: defaultC,
+          auto_exposure: false,
+          auto_focus: false,
+        });
         setSyncStatus('synced');
       } catch {
         scheduleDispatch({
-          reset: true,
           control_mode: 'auto',
           exposure: defaultExp,
           gain: defaultGain,
@@ -251,8 +264,8 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
   // Handler: Change Focus (Lens Position)
   const handleFocusChange = (newFocus: number) => {
     if (controlsLocked) return;
-    const safeFocus = newFocus > 0 ? newFocus : 120;
-    setFocus(newFocus);
+    const safeFocus = newFocus >= 0 ? newFocus : 120;
+    setFocus(safeFocus);
     setHasUnsavedChanges(true);
     setJustSaved(false);
     onUpdateConfig?.({ focus: safeFocus, controlMode: 'manual' });
@@ -279,7 +292,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
       control_mode: 'manual',
       exposure,
       gain,
-      focus: focus > 0 ? focus : 120,
+      focus: focus >= 0 ? focus : 120,
       brightness: newB,
       contrast,
       auto_exposure: false,
@@ -298,7 +311,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
       control_mode: 'manual',
       exposure,
       gain,
-      focus: focus > 0 ? focus : 120,
+      focus: focus >= 0 ? focus : 120,
       brightness,
       contrast: newC,
       auto_exposure: false,
@@ -322,7 +335,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
         control_mode: mode,
         exposure: mode === 'auto' ? 16 : exposure,
         gain: mode === 'auto' ? 400 : gain,
-        focus: mode === 'auto' ? 120 : (focus > 0 ? focus : 120),
+        focus: mode === 'auto' ? 120 : (focus >= 0 ? focus : 120),
         brightness: mode === 'auto' ? 0 : brightness,
         contrast: mode === 'auto' ? 50 : contrast,
         auto_exposure: false,
@@ -336,7 +349,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
         exposure: normalizeExposureMs(saved?.exposure, mode === 'auto' ? 16 : exposure),
         gain: typeof saved?.gain === 'number' ? saved.gain : (mode === 'auto' ? 400 : gain),
         iso: typeof saved?.gain === 'number' ? saved.gain : (mode === 'auto' ? 400 : gain),
-        focus: typeof saved?.focus === 'number' && saved.focus > 0 ? saved.focus : (mode === 'auto' ? 120 : (focus > 0 ? focus : 120)),
+        focus: typeof saved?.focus === 'number' && saved.focus >= 0 ? saved.focus : (mode === 'auto' ? 120 : (focus >= 0 ? focus : 120)),
         brightness: typeof saved?.brightness === 'number' ? saved.brightness : (mode === 'auto' ? 0 : brightness),
         contrast: typeof saved?.contrast === 'number' ? saved.contrast : (mode === 'auto' ? 50 : contrast),
         autoExposure: false,
@@ -374,7 +387,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
 
       const savedExp = normalizeExposureMs(s?.exposure, 16);
       const savedGain = typeof s?.gain === 'number' ? s.gain : 400;
-      const savedFocus = typeof s?.focus === 'number' && s.focus > 0 ? s.focus : 120;
+      const savedFocus = typeof s?.focus === 'number' && s.focus >= 0 ? s.focus : 120;
       const savedB = typeof s?.brightness === 'number' ? s.brightness : 0;
       const savedC = typeof s?.contrast === 'number' ? s.contrast : 50;
       const savedMode: 'auto' | 'manual' =
@@ -694,51 +707,51 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
               />
             </div>
           </div>
-
-          {/* --- 5. Save & Reset Actions (in the same line) --- */}
-          <div className="pt-2 grid grid-cols-2 gap-2 border-t border-[var(--border-color)]">
-            <button
-              type="button"
-              disabled={controlsLocked || isSavingToDb}
-              onClick={handleSaveToDb}
-              title="Save current camera settings to database"
-              className={`w-full h-8 rounded-xl text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed px-2 ${
-                justSaved
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-[var(--btn-primary-bg)] hover:opacity-95 text-[var(--btn-primary-text)]'
-              }`}
-            >
-              {isSavingToDb ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  <span className="truncate">Saving...</span>
-                </>
-              ) : justSaved ? (
-                <>
-                  <Check className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Saved</span>
-                </>
-              ) : (
-                <>
-                  <Save className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Save Settings{hasUnsavedChanges ? ' *' : ''}</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={controlsLocked}
-              onClick={handleResetDefaults}
-              title="Reset sliders to saved database settings"
-              className="w-full h-8 rounded-xl border border-[var(--border-color)] hover:bg-[var(--btn-secondary-hover)] text-[var(--text-secondary)] text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed px-2"
-            >
-              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Reset to Saved</span>
-            </button>
-          </div>
         </div>
       )}
+
+      {/* --- Save & Reset Actions (always available for both Auto and Manual so DB state is explicit) --- */}
+      <div className="pt-2.5 mt-2.5 grid grid-cols-2 gap-2 border-t border-[var(--border-color)]">
+        <button
+          type="button"
+          disabled={controlsLocked || isSavingToDb}
+          onClick={handleSaveToDb}
+          title="Save current camera settings to database"
+          className={`w-full h-8 rounded-xl text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed px-2 ${
+            justSaved
+              ? 'bg-emerald-600 text-white'
+              : 'bg-[var(--btn-primary-bg)] hover:opacity-95 text-[var(--btn-primary-text)]'
+          }`}
+        >
+          {isSavingToDb ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span className="truncate">Saving...</span>
+            </>
+          ) : justSaved ? (
+            <>
+              <Check className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Saved</span>
+            </>
+          ) : (
+            <>
+              <Save className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Save Settings{hasUnsavedChanges ? ' *' : ''}</span>
+            </>
+          )}
+        </button>
+
+        <button
+          type="button"
+          disabled={controlsLocked}
+          onClick={handleResetDefaults}
+          title="Reset controls to saved database settings"
+          className="w-full h-8 rounded-xl border border-[var(--border-color)] hover:bg-[var(--btn-secondary-hover)] text-[var(--text-secondary)] text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed px-2"
+        >
+          <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Reset to Saved</span>
+        </button>
+      </div>
     </div>
   );
 };

@@ -2,6 +2,7 @@
   "fps": 30.0,
   "kind": "TCN",
   "sam2_weights": "../train_model/sam2.1_hiera_large.pt",
+  "egohos_weights": "../train_model/egohos",
   "detection": {
     "python": "",
     "sam2_folder": "../train_model",

@@ -27,6 +27,7 @@ def _get_or_create_session(
     original_filename: Optional[str],
     model_name: Optional[str],
     cycle_mode: Optional[bool] = None,
+    save_results: Optional[bool] = None,
 ) -> Dict[str, Any]:
     with _sessions_lock:
         existing = _sessions.get(session_id)
@@ -52,6 +53,8 @@ def _get_or_create_session(
             mon, active_model, steps = seqinf.start_cycle(
                 session_id, model_name=model_name, cycle_mode=cycle_mode
             )
+            if save_results is not None and hasattr(mon, "save_results"):
+                mon.save_results = bool(save_results)
         except seqinf.SequenceBusyError as e:
             app_state.exit_inference("camera")
             raise RuntimeError(str(e))
@@ -108,6 +111,7 @@ def run_inference(
     t: Optional[float] = None,
     cycle_mode: Optional[bool] = None,
     draw_annotated: bool = True,
+    save_results: Optional[bool] = None,
     **_kw,
 ) -> Tuple[Dict[str, Any], Any]:
     """Process one live BGR camera frame -> (stats, annotated_frame)."""
@@ -115,10 +119,15 @@ def run_inference(
         return _control_stats(session_id, "PAUSED"), frame
 
     try:
-        session = _get_or_create_session(session_id, video_name, model_name, cycle_mode=cycle_mode)
+        session = _get_or_create_session(
+            session_id, video_name, model_name, cycle_mode=cycle_mode, save_results=save_results
+        )
     except RuntimeError as e:
         logger.warning(f"Could not start camera session {session_id}: {e}")
         return _control_stats(session_id, "error", error=str(e)), frame
+
+    if save_results is not None and session.get("mon") is not None and hasattr(session["mon"], "save_results"):
+        session["mon"].save_results = bool(save_results)
 
     session["last_active"] = time.time()
     if session.get("final") is not None:

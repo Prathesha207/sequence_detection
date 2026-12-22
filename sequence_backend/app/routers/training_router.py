@@ -93,6 +93,9 @@ def save_training_output_folder(payload: Dict[str, Any] = Body(...)):
             )
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error", "Invalid output folder"))
+        if save_cam is not None:
+            from app.services.oak_camera_service import oak_camera_service
+            oak_camera_service.set_inference_save_results(bool(save_cam))
         return res
     except HTTPException:
         raise

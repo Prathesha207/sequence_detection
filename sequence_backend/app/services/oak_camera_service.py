@@ -1,5 +1,7 @@
 import asyncio
+import ipaddress
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -17,6 +19,93 @@ logger = logging.getLogger("oak-camera")
 
 # Sentinel placed between videos in folder mode (not the final EOF None)
 _VIDEO_BOUNDARY = object()
+
+# Guards dai.Device.getAllAvailableDevices() against concurrent XLink segfaults
+_depthai_device_enum_lock = threading.Lock()
+
+
+def _is_ip_address(val: str | None) -> bool:
+    s = (val or "").strip()
+    if not s:
+        return False
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_usb_port_path(val: str | None) -> bool:
+    """Match USB topology strings like '1.5' or '2.1.3' (never valid IPv4/IPv6)."""
+    s = (val or "").strip()
+    if not s or _is_ip_address(s):
+        return False
+    return bool(re.fullmatch(r"\d+(?:\.\d+){1,2}", s))
+
+
+def _extract_dai_device_id(obj: Any) -> str:
+    """Extract unique DepthAI hardware ID (deviceId in DAI 3.x, mxid in DAI 2.x)."""
+    if obj is None:
+        return ""
+    for attr in ("deviceId", "mxid"):
+        val = str(getattr(obj, attr, "") or "").strip()
+        if val:
+            return val
+    for fn_name in ("getDeviceId", "getMxId"):
+        fn = getattr(obj, fn_name, None)
+        if callable(fn):
+            try:
+                val = str(fn() or "").strip()
+                if val:
+                    return val
+            except Exception:
+                pass
+    get_desc = getattr(obj, "getXLinkDeviceDesc", None)
+    if callable(get_desc):
+        try:
+            desc = get_desc()
+            for attr in ("mxid", "deviceId"):
+                val = str(getattr(desc, attr, "") or "").strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+    return ""
+
+
+def classify_dai_device(d: Any) -> tuple[bool, str, str, str]:
+    """Return (is_usb, mxid, ip_or_id, display_name) for a DepthAI DeviceInfo."""
+    mxid = _extract_dai_device_id(d)
+    name = str(getattr(d, "name", "") or "").strip()
+    protocol = str(getattr(d, "protocol", "") or "").strip()
+    state = str(getattr(d, "state", "") or "").strip()
+    desc_name = ""
+    try:
+        desc = d.getXLinkDeviceDesc()
+        desc_name = str(getattr(desc, "name", "") or "").strip()
+    except Exception:
+        pass
+
+    proto_upper = protocol.upper()
+    if "TCP" in proto_upper or _is_ip_address(desc_name) or _is_ip_address(name) or desc_name.lower().endswith(".local") or name.lower().endswith(".local"):
+        is_usb = False
+    elif "USB" in proto_upper or "usb" in name.lower() or "usb" in state.lower():
+        is_usb = True
+    else:
+        is_usb = not (_is_ip_address(desc_name) or _is_ip_address(name))
+
+    if is_usb:
+        ip_or_id = mxid or desc_name or name or "usb"
+        if mxid:
+            display_name = f"OAK USB ({mxid[:8]})"
+        elif _is_usb_port_path(desc_name or name):
+            display_name = f"OAK USB (Port {desc_name or name})"
+        else:
+            display_name = desc_name or name or "OAK USB Camera"
+    else:
+        ip_or_id = desc_name or name or mxid
+        display_name = f"OAK PoE ({ip_or_id})" if ip_or_id else "OAK PoE Camera"
+    return is_usb, mxid, ip_or_id, display_name
 
 
 
@@ -87,11 +176,17 @@ class OakCameraService:
         self._latest_bgr: np.ndarray | None = None
         self._latest_jpeg: bytes | None = None
         self._latest_bgr_seq: int = 0
+        self._latest_raw_pkt: Any = None
+        self._latest_raw_pkt_seq: int = 0
+        self._adj_lut: np.ndarray | None = None
         self._pipeline_width: int = 1920
         self._pipeline_height: int = 1080
 
         # ---- Camera settings ----
         self._active_camera_id: int | None = None
+        self._active_device_id: str | None = None
+        self._active_connection_type: str | None = None
+        self._active_identifier: str | None = None
         self.control_mode: str = "auto"
         self.current_brightness: int = 0
         self.current_contrast: int = 50
@@ -145,18 +240,25 @@ class OakCameraService:
 
     # ==================== Device ====================
 
-    async def connect(self, ip: str) -> bool:
+    async def connect(self, ip: str, connection_type: str | None = None) -> bool:
         loop = asyncio.get_running_loop()
         self._last_connection_error = None
         for attempt in range(2):
             try:
-                logger.info(f"[DEVICE] Connecting to {ip} (attempt {attempt + 1}/2)")
-                device_info = self._resolve_device_info(ip)
+                logger.info(f"[DEVICE] Connecting to {ip} (type={connection_type or 'auto'}, attempt {attempt + 1}/2)")
+                device_info = await loop.run_in_executor(None, self._resolve_device_info, ip, connection_type)
                 logger.info(f"[DEVICE] Resolved connection target: {device_info}")
                 self.device = await loop.run_in_executor(None, dai.Device, device_info)
                 self.device.setLogLevel(dai.LogLevel.WARN)
                 self.device.setLogOutputLevel(dai.LogLevel.WARN)
                 self.is_connected = True
+                resolved_hw_id = _extract_dai_device_id(self.device) or _extract_dai_device_id(device_info)
+                resolved_mode = (connection_type or "").strip().lower()
+                if resolved_mode not in ("usb", "ip"):
+                    resolved_mode = "ip" if (_is_ip_address(ip) or ip.lower().endswith(".local") or "TCP" in str(getattr(device_info, "protocol", "")).upper()) else "usb"
+                self._active_device_id = resolved_hw_id or None
+                self._active_connection_type = resolved_mode
+                self._active_identifier = (ip or "").strip() or None
 
                 try:
                     usb_speed = self.device.getUsbSpeed()
@@ -219,40 +321,52 @@ class OakCameraService:
         return False
 
     @staticmethod
-    def _resolve_device_info(identifier: str):
-        """Resolve a database value to a current USB or network DeviceInfo."""
+    def _resolve_device_info(identifier: str, connection_type: str | None = None):
+        """Strictly resolve a DB camera to its matching USB or IP DeviceInfo (no cross-fallback)."""
         value = (identifier or "").strip()
-        available = dai.Device.getAllAvailableDevices()
+        mode = (connection_type or "").strip().lower()
+        if mode not in ("usb", "ip"):
+            mode = "ip" if (_is_ip_address(value) or value.lower().endswith(".local")) else "usb"
 
-        if not available:
-            raise RuntimeError("No OAK device found over USB or network")
+        with _depthai_device_enum_lock:
+            available = dai.Device.getAllAvailableDevices()
 
-        # 1. Match against MXID, deviceId, name, or description
-        if value and value.lower() not in {"", "usb", "auto", "127.0.0.1", "localhost"}:
+        if mode == "ip":
+            if not value or value.lower() in {"usb", "auto"}:
+                raise RuntimeError("No IP address configured for IP camera")
             for device_info in available:
-                device_id = str(getattr(device_info, "deviceId", "") or "")
-                mxid = str(getattr(device_info, "mxid", "") or "")
-                name = str(getattr(device_info, "name", "") or "")
+                is_usb, mxid, ip_or_id, _ = classify_dai_device(device_info)
+                if is_usb:
+                    continue
+                device_id = str(getattr(device_info, "deviceId", "") or "").strip()
+                name = str(getattr(device_info, "name", "") or "").strip()
+                if value in {ip_or_id, name, mxid, device_id}:
+                    return device_info
+            # Allow direct TCP connection across subnets when broadcast discovery didn't see it
+            if _is_ip_address(value) or "." in value or value.lower().endswith(".local"):
+                return dai.DeviceInfo(value)
+            raise RuntimeError(f"Configured IP camera '{value}' was not found on the network")
+
+        # Strict USB resolution
+        usb_devices = [d for d in available if classify_dai_device(d)[0]]
+        if not usb_devices:
+            raise RuntimeError("No USB OAK camera detected (check USB cable/port)")
+
+        if value and value.lower() not in {"", "usb", "auto", "127.0.0.1", "localhost"}:
+            for device_info in usb_devices:
+                _, mxid, ip_or_id, _ = classify_dai_device(device_info)
+                device_id = str(getattr(device_info, "deviceId", "") or "").strip()
+                name = str(getattr(device_info, "name", "") or "").strip()
                 desc_name = ""
                 try:
-                    desc_name = str(getattr(device_info.getXLinkDeviceDesc(), "name", ""))
+                    desc_name = str(getattr(device_info.getXLinkDeviceDesc(), "name", "") or "").strip()
                 except Exception:
                     pass
-                if value in {device_id, mxid, name, desc_name}:
+                if value in {device_id, mxid, ip_or_id, name, desc_name}:
                     return device_info
-            logger.warning(
-                f"[DEVICE] Identifier '{value}' not matched in visible devices. Trying available devices..."
-            )
+            raise RuntimeError(f"Configured USB camera '{value}' is not connected")
 
-        # 2. Prefer USB devices
-        for device_info in available:
-            name = str(getattr(device_info, "name", "")).lower()
-            state = str(getattr(device_info, "state", "")).lower()
-            if "usb" in name or "usb" in state or "tcp" not in state:
-                return device_info
-
-        # 3. Fallback to first discovered device
-        return available[0]
+        return usb_devices[0]
 
     async def disconnect(self) -> None:
         try:
@@ -276,6 +390,9 @@ class OakCameraService:
         finally:
             self.device = None
             self.is_connected = False
+            self._active_device_id = None
+            self._active_connection_type = None
+            self._active_identifier = None
 
     # ==================== Pipeline ====================
 
@@ -356,8 +473,7 @@ class OakCameraService:
                 init_ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
                 init_ctrl.setManualFocus(self.current_focus)
                 init_ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-                init_ctrl.setBrightness(0)
-                init_ctrl.setContrast(0)
+                self._rebuild_adjustment_lut()
                 logger.info("[PIPELINE] Auto mode: calibrated steady stream (Focus=120, Exp=16ms, Gain=400 ISO, continuous AF hunting disabled)")
             else:
                 self._ae_limit_us = None
@@ -387,10 +503,7 @@ class OakCameraService:
                 init_ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
                 init_ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
                 init_ctrl.setManualFocus(self.current_focus)
-                hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
-                hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
-                init_ctrl.setBrightness(hw_b)
-                init_ctrl.setContrast(hw_c)
+                self._rebuild_adjustment_lut()
                 logger.info(
                     f"[PIPELINE] Manual (from DB): exp={self.current_exposure_us}µs ({self.current_exposure_us / 1000:.1f}ms), "
                     f"gain={self.current_gain}, focus={self.current_focus}, "
@@ -468,6 +581,7 @@ class OakCameraService:
                 self._control_queue = None
                 self._latest_jpeg = None
                 self._latest_bgr = None
+                self._latest_raw_pkt = None
             logger.info("[PIPELINE] Cleaned up")
 
     def _on_device_lost(self, reason: str = "Device disconnected") -> None:
@@ -479,6 +593,10 @@ class OakCameraService:
             self._is_running = False
             self.is_connected = False
             self._is_streaming = False
+            self._active_camera_id = None
+            self._active_device_id = None
+            self._active_connection_type = None
+            self._active_identifier = None
 
             # Signal capture & inference loops to stop
             self._mjpeg_stop.set()
@@ -694,22 +812,22 @@ class OakCameraService:
                 except Exception as e:
                     logger.warning(f"[MJPEG] Frame extraction failed: {e}")
                     continue
-                self._latest_jpeg = jpeg
                 frames += 1
-
-                # Push to all subscribed client queues thread-safely
-                # Keep stream/event loop errors completely isolated from camera hardware errors!
+                # Push to all subscribed client queues thread-safely (skip when software LUT owns stream)
                 has_subscribers = bool(self._stream_subscribers) or (self._stream_queue is not None)
                 loop = self._server_loop
-                if has_subscribers and loop is not None and not loop.is_closed():
-                    try:
-                        loop.call_soon_threadsafe(self._push_sync, jpeg)
-                        frames_pushed += 1
-                    except RuntimeError:
-                        # Event loop closed / server reload — do NOT treat as camera device failure!
-                        pass
-                    except Exception as push_err:
-                        logger.debug(f"[MJPEG] Stream push error: {push_err}")
+                if self._adj_lut is None:
+                    self._latest_jpeg = jpeg
+                    if has_subscribers and loop is not None and not loop.is_closed():
+                        try:
+                            loop.call_soon_threadsafe(self._push_sync, jpeg)
+                            frames_pushed += 1
+                        except RuntimeError:
+                            pass
+                        except Exception as push_err:
+                            logger.debug(f"[MJPEG] Stream push error: {push_err}")
+                    else:
+                        frames_dropped += 1
                 else:
                     frames_dropped += 1
 
@@ -848,15 +966,19 @@ class OakCameraService:
                         logger.exception("[RECORD] Could not queue captured camera packet")
 
                 # Preview / inference queue always keeps only the newest packet for minimal latency
-                while not self._hires_packet_queue.empty():
+                self._latest_raw_pkt = pkt
+                self._latest_raw_pkt_seq += 1
+
+                if not (self._inference_ws_active and not self._inference_offline):
+                    while not self._hires_packet_queue.empty():
+                        try:
+                            self._hires_packet_queue.get_nowait()
+                        except Empty:
+                            break
                     try:
-                        self._hires_packet_queue.get_nowait()
-                    except Empty:
-                        break
-                try:
-                    self._hires_packet_queue.put_nowait(pkt)
-                except Full:
-                    pass
+                        self._hires_packet_queue.put_nowait(pkt)
+                    except Full:
+                        pass
 
         except Exception as e:
             err_msg = str(e)
@@ -870,8 +992,45 @@ class OakCameraService:
 
     # ---- Thread 3: Converter (preview / inference — always newest frame) ----
 
+    def _rebuild_adjustment_lut(self) -> None:
+        """Build 256-entry uint8 LUT for Brightness (-50..+50 -> -100..+100) and Contrast (0..100, neutral=50).
+        Clamps cleanly to [0, 255] without cv2.convertScaleAbs dark-pixel inversion and works on OAK-4 RVC4
+        where hardware CameraControl.setBrightness()/setContrast() are unsupported.
+        """
+        if self.control_mode != "manual":
+            self._adj_lut = None
+            return
+        b = int(self.current_brightness)
+        c = int(self.current_contrast)
+        if b == 0 and c in (0, 50):
+            self._adj_lut = None
+            return
+        alpha = (c / 50.0) if c > 0 else 1.0
+        beta = float(b) * 2.0
+        x = np.arange(256, dtype=np.float32)
+        self._adj_lut = np.clip((x - 128.0) * alpha + 128.0 + beta, 0, 255).astype(np.uint8)
+
+    def _apply_lut(self, bgr: np.ndarray | None) -> np.ndarray | None:
+        lut = self._adj_lut
+        if bgr is None or lut is None:
+            return bgr
+        return cv2.LUT(bgr, lut)
+
+    def _packet_to_bgr(self, pkt) -> np.ndarray | None:
+        """Decode one NV12 DepthAI packet to BGR and apply clamped LUT brightness/contrast if active."""
+        if pkt is None:
+            return None
+        return self._apply_lut(pkt.getCvFrame())
+
+    def set_inference_save_results(self, enabled: bool) -> None:
+        """Update live camera inference saving toggle immediately (even mid-run)."""
+        self._inference_save_results = bool(enabled)
+        logger.info(f"[INFERENCE] Live camera save_results updated -> {self._inference_save_results}")
+
     def _convert_loop(self) -> None:
-        """Pulls the newest NV12 packet, converts to BGR (getCvFrame), stores latest for inference/snapshots."""
+        """Pulls the newest NV12 packet, converts to BGR (getCvFrame), stores latest for idle snapshots.
+        When live camera inference owns the stream, conversion runs on-demand inside _inference_worker
+        so CPU is not burned converting 20+ unused 1080p frames every second."""
         logger.info("[CONVERT] Thread running")
         frames = 0
         last_log = time.time()
@@ -879,7 +1038,12 @@ class OakCameraService:
 
         try:
             while not self._convert_stop.is_set() or not self._hires_packet_queue.empty():
-                # Drain to the newest available packet so preview/inference never lags behind
+                if self._inference_ws_active and not self._inference_offline:
+                    self._drain_hires_packet_queue()
+                    time.sleep(0.02)
+                    continue
+
+                # Drain to the newest available packet so preview/snapshots never lag behind
                 pkt = None
                 while not self._hires_packet_queue.empty():
                     try:
@@ -893,25 +1057,33 @@ class OakCameraService:
                         continue
 
                 try:
-                    raw_bgr = pkt.getCvFrame()
+                    display_bgr = self._packet_to_bgr(pkt)
+                    if display_bgr is None:
+                        continue
                 except Exception as e:
                     logger.warning(f"[CONVERT] getCvFrame failed: {e}")
                     continue
 
                 if not _first_frame_logged:
-                    logger.info(f"[CONVERT] First frame received — shape={raw_bgr.shape} | ae_limit_us={self._ae_limit_us} | configured_fps={self._configured_fps}")
+                    logger.info(f"[CONVERT] First frame received — shape={display_bgr.shape} | ae_limit_us={self._ae_limit_us} | configured_fps={self._configured_fps}")
                     _first_frame_logged = True
-
-                # Apply software adjustments ONLY when explicitly non-neutral and in manual mode.
-                # Default contrast (50 or 0) and brightness 0 is neutral.
-                is_neutral = (self.current_brightness == 0) and (self.current_contrast in (0, 50))
-                if not is_neutral and self.control_mode == "manual":
-                    display_bgr = self._apply_adjustments(raw_bgr)
-                else:
-                    display_bgr = raw_bgr
 
                 self._latest_bgr = display_bgr  # GIL-safe single reference assignment
                 self._latest_bgr_seq += 1
+
+                # When software LUT brightness/contrast is active during idle preview, push adjusted MJPEG frames
+                if self._adj_lut is not None:
+                    has_subscribers = bool(self._stream_subscribers) or (self._stream_queue is not None)
+                    loop = self._server_loop
+                    if has_subscribers and loop is not None and not loop.is_closed():
+                        ok_j, buf_j = cv2.imencode(".jpg", display_bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                        if ok_j:
+                            jpeg_lut = buf_j.tobytes()
+                            self._latest_jpeg = jpeg_lut
+                            try:
+                                loop.call_soon_threadsafe(self._push_sync, jpeg_lut)
+                            except Exception:
+                                pass
 
                 frames += 1
                 now = time.time()
@@ -955,15 +1127,12 @@ class OakCameraService:
                     except Exception:
                         pass
 
-                    is_neutral = (self.current_brightness == 0) and (self.current_contrast in (0, 50))
-                    # Fast path: feed raw sensor NV12 planes directly into FFV1 (no BGR conversion)
-                    if getattr(rec, "is_raw_nv12", False) and (is_neutral or self.control_mode != "manual"):
+                    # Fast path: feed raw sensor NV12 planes directly into FFV1 unless LUT adjustment is active
+                    if getattr(rec, "is_raw_nv12", False) and self._adj_lut is None:
                         if self._feed_lossless_recording(rec, pkt, cam_ts_sec=cam_ts_sec, seq_num=seq_num):
                             continue
 
-                    frame = pkt.getCvFrame()
-                    if not is_neutral and self.control_mode == "manual":
-                        frame = self._apply_adjustments(frame)
+                    frame = self._apply_lut(pkt.getCvFrame())
 
                     rec.add_frame(frame, cam_ts_sec=cam_ts_sec, seq_num=seq_num, copy_frame=False)
                 except Exception as e:
@@ -1074,25 +1243,6 @@ class OakCameraService:
         frame = self._latest_bgr
         return frame.copy() if frame is not None else None
 
-    # ==================== Image Adjustments ====================
-
-    def _apply_adjustments(self, frame: np.ndarray) -> np.ndarray:
-        c = self.current_contrast
-        b = self.current_brightness
-
-        # If neutral, return frame directly without copying or modifying
-        if (c == 0 or c == 50) and b == 0:
-            return frame
-
-        # Contrast: 50 is neutral (1.0x). 0..100 maps to 0.0x..2.0x
-        alpha = (float(c) / 50.0) if c > 0 else 1.0
-        beta = float(b)
-
-        if abs(alpha - 1.0) < 0.01 and abs(beta) < 0.01:
-            return frame
-
-        return cv2.convertScaleAbs(frame, alpha=alpha, beta=beta)
-
     # ==================== Camera Controls ====================
 
     @property
@@ -1108,6 +1258,43 @@ class OakCameraService:
         exp_us = int(round(val * 1000.0)) if val <= 1000.0 else int(round(val))
         max_period_us = max(1000, int(1_000_000 / max(self._configured_fps, 1)))
         return max(100, min(max_period_us, exp_us))
+
+    def _load_controls_from_config(self, config) -> None:
+        """Hydrate runtime control state from the DB camera row BEFORE connecting hardware."""
+        if config is None:
+            return
+        self._active_camera_id = getattr(config, "id", None)
+        fps = int(getattr(config, "fps", None) or 30)
+        self._configured_fps = fps
+        control_mode = (getattr(config, "control_mode", None) or "auto").lower()
+        if control_mode not in ("auto", "manual"):
+            control_mode = "auto"
+        self.control_mode = control_mode
+        self._ae_limit_us = None
+        self.auto_exposure_enabled = False
+        self.auto_focus_enabled = False
+
+        if control_mode == "auto":
+            self.current_exposure_us = 16000
+            self.current_gain = 400
+            self.current_focus = 120
+            self.current_brightness = 0
+            self.current_contrast = 50
+            self._rebuild_adjustment_lut()
+            return
+
+        raw_exp = getattr(config, "exposure", None)
+        raw_gain = getattr(config, "gain", None)
+        raw_focus = getattr(config, "focus", None)
+        raw_brightness = getattr(config, "brightness", None)
+        raw_contrast = getattr(config, "contrast", None)
+
+        self.current_exposure_us = self._normalize_exposure_us(raw_exp if raw_exp is not None else 16)
+        self.current_gain = max(100, min(1600, int(round(float(raw_gain if raw_gain is not None else 400)))))
+        self.current_focus = max(0, min(255, int(round(float(raw_focus if raw_focus is not None and raw_focus >= 0 else 120)))))
+        self.current_brightness = max(-50, min(50, int(round(float(raw_brightness if raw_brightness is not None else 0)))))
+        self.current_contrast = max(0, min(100, int(round(float(raw_contrast if raw_contrast is not None else 50)))))
+        self._rebuild_adjustment_lut()
 
     def get_current_controls(self) -> dict:
         return {
@@ -1137,14 +1324,7 @@ class OakCameraService:
             except Exception:
                 pass
             ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-
-            hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
-            hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
-            try:
-                ctrl.setBrightness(hw_b)
-                ctrl.setContrast(hw_c)
-            except Exception:
-                pass
+            self._rebuild_adjustment_lut()
 
             if lock_awb is not None:
                 try:
@@ -1194,9 +1374,9 @@ class OakCameraService:
                 self.current_brightness = cam.brightness if cam.brightness is not None else 0
                 self.current_contrast = cam.contrast if cam.contrast is not None else 50
                 self.current_gain = int(cam.gain) if cam.gain is not None else 400
-                self.current_focus = int(cam.focus) if cam.focus and cam.focus > 0 else 120
+                self.current_focus = int(cam.focus) if cam.focus is not None and cam.focus >= 0 else 120
                 exp_ms = float(cam.exposure) if cam.exposure is not None else 16.0
-                self.current_exposure_us = int(round(exp_ms * 1000.0))
+                self.current_exposure_us = self._normalize_exposure_us(exp_ms)
                 self.auto_exposure_enabled = bool(cam.auto_exposure)
                 self.auto_focus_enabled = bool(cam.auto_focus)
                 self.control_mode = cam.control_mode or "manual"
@@ -1211,6 +1391,8 @@ class OakCameraService:
                 self.control_mode = "manual"
         finally:
             db.close()
+
+        self._rebuild_adjustment_lut()
 
         if not self._is_running or not self.is_connected or self._control_queue is None:
             return {
@@ -1229,10 +1411,6 @@ class OakCameraService:
                 ctrl.setAutoWhiteBalanceLock(False)
             except Exception:
                 pass
-            hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
-            ctrl.setBrightness(hw_b)
-            hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
-            ctrl.setContrast(hw_c)
 
             self._control_queue.send(ctrl)
             logger.info(f"[CONTROL] 🔄 Camera reset to saved database settings (Focus={self.current_focus}, Exp={self.current_exposure_us}µs, Gain={self.current_gain})")
@@ -1302,6 +1480,8 @@ class OakCameraService:
         elif auto_focus is False or (auto_focus is None and focus is not None):
             self.auto_focus_enabled = False
 
+        self._rebuild_adjustment_lut()
+
         if not self._is_running or not self.is_connected or self._control_queue is None:
             return {"status": "ok", "settings": self.get_current_controls()}
 
@@ -1347,25 +1527,8 @@ class OakCameraService:
             except Exception as e:
                 logger.warning(f"[CONTROL] setManualFocus failed: {e}")
 
-        # 4. Hardware Brightness (-10 to 10)
-        if self.control_mode == "manual" or brightness is not None:
-            try:
-                hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
-                ctrl.setBrightness(hw_b)
-                should_send = True
-            except Exception as e:
-                logger.debug(f"[CONTROL] setBrightness failed: {e}")
-
-        # 5. Hardware Contrast (-10 to 10)
-        if self.control_mode == "manual" or contrast is not None:
-            try:
-                hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
-                ctrl.setContrast(hw_c)
-                should_send = True
-            except Exception as e:
-                logger.debug(f"[CONTROL] setContrast failed: {e}")
-
-        # 6. Send to device
+        # 4. Brightness & Contrast use software cv2.LUT (OAK-4 RVC4 ignores hardware setBrightness/setContrast)
+        # Send hardware packet only when exposure/gain/focus controls changed.
         if should_send:
             try:
                 self._control_queue.send(ctrl)
@@ -1521,7 +1684,6 @@ class OakCameraService:
         current_fps = 0.0
 
         continuous_mode = bool(self._inference_continuous)
-        save_enabled = bool(self._inference_save_results)
         run_dir: str | None = None
         recorder: InferenceRecorder | None = None
         recording_active = False
@@ -1531,6 +1693,7 @@ class OakCameraService:
         last_annotated = None
         preroll: deque[tuple[float, np.ndarray, dict]] = deque(maxlen=60)
         last_seen_seq = -1
+        last_seen_pkt_seq = -1
 
         def _ensure_run_dir() -> str:
             nonlocal run_dir
@@ -1594,13 +1757,39 @@ class OakCameraService:
                         break
                     self._latest_bgr = frame
                 else:
-                    if self._latest_bgr is None or self._latest_bgr_seq == last_seen_seq:
-                        time.sleep(0.005)
+                    # On-demand NV12 -> BGR conversion: convert ONLY the frame passed to ML
+                    # rather than converting all 30 FPS in _convert_loop while ML runs ~8 FPS.
+                    pkt = self._latest_raw_pkt
+                    pkt_seq = self._latest_raw_pkt_seq
+                    if pkt is not None and pkt_seq != last_seen_pkt_seq:
+                        last_seen_pkt_seq = pkt_seq
+                        try:
+                            frame = self._packet_to_bgr(pkt)
+                        except Exception as conv_err:
+                            logger.warning(f"[INFERENCE] Frame decode failed: {conv_err}")
+                            continue
+                        if frame is None:
+                            continue
+                        self._latest_bgr = frame
+                    elif self._latest_bgr is not None and self._latest_bgr_seq != last_seen_seq:
+                        last_seen_seq = self._latest_bgr_seq
+                        frame = self._latest_bgr
+                    else:
+                        time.sleep(0.004)
                         continue
-                    last_seen_seq = self._latest_bgr_seq
-                    frame = self._latest_bgr
 
-                # ── Run inference on exact frame passed to ML (zero-copy; _convert_loop produces a fresh array) ──
+                # Check live save toggle dynamically so turning Save OFF stops writes immediately.
+                save_enabled = bool(self._inference_save_results)
+                if not save_enabled:
+                    if recorder is not None:
+                        logger.info(f"[INFERENCE] Save toggled OFF mid-cycle — discarding {sequence_label or 'pending'}")
+                        recorder.discard()
+                        recorder = None
+                    recording_active = False
+                    last_annotated = None
+                    preroll.clear()
+
+                # ── Run inference on exact frame passed to ML ──
                 raw_ml_frame = frame
                 want_draw = save_enabled and ((not continuous_mode) or sequence_active)
                 t_start = time.perf_counter()
@@ -1611,6 +1800,7 @@ class OakCameraService:
                     model_name=getattr(self, "_current_model_name", None),
                     cycle_mode=continuous_mode,
                     draw_annotated=want_draw,
+                    save_results=save_enabled,
                 )
                 latency_ms = (time.perf_counter() - t_start) * 1000
 
@@ -2566,6 +2756,53 @@ class OakCameraService:
 
     # ==================== App Lifecycle (connect / disconnect) ====================
 
+    def get_same_device_conflict(self, config) -> str | None:
+        """Prevent connecting USB+IP simultaneously for the same physical OAK camera."""
+        if not (self._is_running or self.is_connected) or not self._active_connection_type:
+            return None
+
+        target_id = getattr(config, "id", None)
+        if target_id is not None and self._active_camera_id == target_id:
+            return None
+
+        target_ident = str(getattr(config, "ip_address", "") or "").strip()
+        target_conn = str(getattr(config, "connection_type", "") or "").strip().lower()
+        if target_conn not in ("usb", "ip"):
+            target_conn = "ip" if (_is_ip_address(target_ident) or target_ident.lower().endswith(".local")) else "usb"
+
+        active_conn = self._active_connection_type
+        if target_conn == active_conn:
+            return None
+
+        target_hw_id = str(getattr(config, "hardware_id", "") or "").strip()
+        usb_booted_without_id = False
+        if not target_hw_id:
+            if target_conn == "usb" and len(target_ident) >= 10 and "." not in target_ident and target_ident.lower() not in {"usb", "auto", "localhost"}:
+                target_hw_id = target_ident
+            else:
+                try:
+                    resolved = self._resolve_device_info(target_ident, target_conn)
+                    target_hw_id = _extract_dai_device_id(resolved)
+                    state_str = str(getattr(resolved, "state", "") or "").upper()
+                    if target_conn == "usb" and not target_hw_id and (_is_usb_port_path(target_ident) or "BOOTED" in state_str):
+                        usb_booted_without_id = True
+                except Exception:
+                    pass
+
+        same_hw = bool(
+            (target_hw_id and self._active_device_id and target_hw_id == self._active_device_id)
+            or (active_conn == "ip" and target_conn == "usb" and (usb_booted_without_id or _is_usb_port_path(target_ident)))
+        )
+        if not same_hw:
+            return None
+
+        active_desc = f"IP ({self._active_identifier})" if active_conn == "ip" else f"USB ({self._active_device_id or self._active_identifier or 'USB'})"
+        target_desc = "USB" if target_conn == "usb" else f"IP ({target_ident})"
+        return (
+            f"Same physical camera is already connected via {active_desc}. "
+            f"Disconnect it first before connecting via {target_desc} — USB and IP cannot be active at the same time for one camera."
+        )
+
     async def start(self, config) -> dict:
         """App startup — connect configured DB device and build pipeline. Does NOT auto-fallback across devices."""
         if config is None or not getattr(config, "ip_address", None):
@@ -2576,17 +2813,39 @@ class OakCameraService:
             }
 
         async with self._lifecycle_lock:
-            if self._is_running:
-                logger.info("[START] Pipeline already running")
+            target_id = getattr(config, "id", None)
+            if self._is_running and target_id is not None and self._active_camera_id == target_id:
+                logger.info("[START] Pipeline already running for active camera")
                 return {
                     "status": "already_running",
                     "camera_id": self._active_camera_id,
+                    "hardware_id": self._active_device_id,
                     "camera_settings": self.get_current_controls(),
                 }
 
+            conflict_msg = self.get_same_device_conflict(config)
+            if conflict_msg:
+                logger.warning(f"[START] Blocked dual USB/IP connection on same physical camera: {conflict_msg}")
+                return {
+                    "status": "error",
+                    "error_code": "SAME_CAMERA_OTHER_INTERFACE",
+                    "message": conflict_msg,
+                }
+
+            if self._is_running or self.is_connected:
+                logger.info(f"[START] Switching camera ({self._active_camera_id} -> {target_id}); stopping previous instance")
+                await asyncio.to_thread(self.stop_inference)
+                self._close_stream_queue()
+                self._latest_jpeg = None
+                await asyncio.to_thread(self._stop_capture_threads)
+                await asyncio.to_thread(self._cleanup_pipeline)
+                await self.disconnect()
+
             try:
+                self._load_controls_from_config(config)
+                conn_type = getattr(config, "connection_type", None)
                 if not self.is_connected:
-                    if not await self.connect(config.ip_address):
+                    if not await self.connect(config.ip_address, connection_type=conn_type):
                         if "already used" in (self._last_connection_error or "").lower() or "in use" in (self._last_connection_error or "").lower():
                             return {
                                 "status": "error",
@@ -2595,8 +2854,8 @@ class OakCameraService:
                             }
                         return {"status": "error", "message": self._last_connection_error or f"Could not connect to camera {config.ip_address}"}
 
-                self.current_brightness = int(config.brightness or 0)
-                self.current_contrast = int(config.contrast if config.contrast is not None and config.contrast != 0 else 50)
+                self.current_brightness = int(config.brightness if config.brightness is not None else 0)
+                self.current_contrast = int(config.contrast if config.contrast is not None else 50)
 
                 if self.device is None:
                     return {"status": "error", "message": "Device not connected"}
@@ -2610,6 +2869,7 @@ class OakCameraService:
 
                 pipeline.start()
                 self._is_running = True
+                self._active_camera_id = target_id
 
                 # Enforce saved DB controls via runtime control queue right after pipeline starts
                 # so camera firmware cannot override initialControl settings.
@@ -2628,6 +2888,7 @@ class OakCameraService:
                 return {
                     "status": "started",
                     "camera_id": self._active_camera_id,
+                    "hardware_id": self._active_device_id,
                     "camera_settings": self.get_current_controls(),
                 }
 
@@ -2657,6 +2918,10 @@ class OakCameraService:
                 await asyncio.to_thread(self._stop_capture_threads)
                 await asyncio.to_thread(self._cleanup_pipeline)
                 await self.disconnect()
+                self._active_camera_id = None
+                self._active_device_id = None
+                self._active_connection_type = None
+                self._active_identifier = None
                 logger.info("[STOP] Camera stopped")
                 realtime_log_service.add_log(
                     "system",
@@ -2668,6 +2933,32 @@ class OakCameraService:
             except Exception as e:
                 logger.error(f"[STOP] Failed: {e}")
                 return {"status": "error", "message": str(e)}
+
+    def stop_sync(self) -> None:
+        """Synchronous teardown used when deleting the currently active camera."""
+        try:
+            self.stop_inference()
+            if self._active_recording and getattr(self._active_recording, "session_id", None):
+                self.stop_recording(self._active_recording.session_id)
+            elif self._inference_session_id:
+                self.stop_recording(self._inference_session_id)
+            self._is_streaming = False
+            self._latest_jpeg = None
+            self._stop_capture_threads()
+            self._cleanup_pipeline()
+            if self.device is not None:
+                try:
+                    self.device.close()
+                except Exception:
+                    pass
+                self.device = None
+            self.is_connected = False
+            self._active_camera_id = None
+            self._active_device_id = None
+            self._active_connection_type = None
+            self._active_identifier = None
+        except Exception as e:
+            logger.warning(f"[STOP_SYNC] Teardown error: {e}")
 
     # ==================== AE Runtime Enforcement ====================
 
@@ -2772,6 +3063,8 @@ class OakCameraService:
             "fps": round(self.current_fps, 1),
             "last_error": getattr(self, "_last_connection_error", None),
             "camera_id": self._active_camera_id,
+            "active_device_id": self._active_device_id,
+            "active_connection_type": self._active_connection_type,
             "camera_settings": self.get_current_controls(),
         }
 

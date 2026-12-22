@@ -6,6 +6,59 @@ import { useTrainingStore } from '../store/trainingStore';
 import { loadModelSteps } from '../utils/modelService';
 import { mapDetections, resetBBoxCache } from '../utils/mlDataMapper';
 import { DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT } from '../utils/constants';
+import type { CanvasVerdictData } from '../store/inferenceStore';
+
+function buildCanvasVerdictData(
+  data: any,
+  fallbackSteps: any[] = [],
+  fallbackName = 'Video'
+): CanvasVerdictData {
+  const seqName = String(
+    data.sequence_name ||
+      (data.sequence_index != null
+        ? `sequence_${String(data.sequence_index).padStart(3, '0')}`
+        : data.original_filename || fallbackName)
+  );
+  const seqVerdict = String(data.verdict || data.cycle_state || 'COMPLETED').toUpperCase();
+  const orderDone = Array.isArray(data.order_done)
+    ? data.order_done.map(Number)
+    : Array.isArray(data.sequence)
+      ? data.sequence
+          .map((x: any) => (typeof x === 'number' ? x : Number(x?.step)))
+          .filter((n: number) => Number.isFinite(n))
+      : [];
+  const rawSteps =
+    Array.isArray(data.steps) && data.steps.length > 0 ? data.steps : fallbackSteps;
+  const parsedSteps = rawSteps.map((s: any, idx: number) => ({
+    step: Number(s?.step ?? idx + 1),
+    label: String(s?.label || s?.action_query || s?.text || ''),
+    status: String(
+      s?.status ||
+        s?.kind ||
+        (typeof s?.done === 'boolean'
+          ? s.done
+            ? 'OK'
+            : 'MISSING'
+          : orderDone.includes(Number(s?.step ?? idx + 1))
+            ? 'OK'
+            : 'PENDING')
+    ),
+    done_s: s?.done_s ?? s?.t ?? null,
+  }));
+  const stepsTotal = parsedSteps.length > 0 ? parsedSteps.length : undefined;
+
+  return {
+    sequence_name: seqName,
+    verdict: seqVerdict,
+    order_done: orderDone,
+    steps: parsedSteps,
+    steps_done: orderDone.length,
+    steps_total: stepsTotal,
+    anomalies: Array.isArray(data.anomalies) ? data.anomalies.map(String) : undefined,
+    output_dir: data.output_dir || null,
+    created_at: Date.now(),
+  };
+}
 
 
 export function useInferenceLoop({
@@ -66,13 +119,93 @@ export function useInferenceLoop({
       let ws: WebSocket | null = null;
       let isMounted = true;
       let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      let pendingFrameMeta: any = null;
+      let activeBlobUrl: string | null = null;
+      let prevBlobUrl: string | null = null;
+
+      const applyLiveTelemetry = (data: any, frameUrl?: string) => {
+        if (frameUrl && setLastCameraFrame) {
+          setLastCameraFrame(frameUrl);
+        } else {
+          const frameImage = data.frame_image || (typeof data.frame === 'string' ? data.frame : undefined);
+          if (frameImage && setLastCameraFrame) {
+            setLastCameraFrame(frameImage);
+          }
+        }
+
+        useInferenceStore.getState().setStats(data);
+
+        const rawStatus = String(data.status || '');
+        const lowerStatus = rawStatus.toLowerCase();
+        const isTerminal =
+          lowerStatus === 'error' ||
+          lowerStatus === 'stopped' ||
+          Boolean(data.done);
+
+        const frameCount = typeof data.frame === 'number' ? data.frame : data.frame_index;
+        if (lowerStatus !== 'queued' && lowerStatus !== 'idle') {
+          if (data.metrics?.fps != null || data.fps != null) {
+            setFps(data.metrics?.fps ?? data.fps ?? 0);
+          }
+          if (frameCount != null) {
+            setFramesProcessed(frameCount);
+            const effFps = data.metrics?.fps || data.fps || 30;
+            setUptimeSeconds(Math.floor(frameCount / effFps));
+          }
+
+          if (data.video_width && data.video_height) {
+            setVideoDimensions({ width: data.video_width, height: data.video_height });
+          }
+
+          const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
+          const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
+          const incomingDetections = mapDetections(data, vw, vh);
+          if (Array.isArray(data.detections) || isTerminal) {
+            setDetections(incomingDetections);
+          }
+        }
+
+        if (isTerminal) {
+          setIsRunning(false);
+          if (lowerStatus === 'error') {
+            const errDetail = data.error || data.anomalies?.join(', ') || data.message || 'Camera inference failed';
+            showToast('error', `Inference error: ${errDetail}`);
+            addLog(`Inference stopped on error: ${errDetail}`, 'error');
+          } else if (data.done && lowerStatus !== 'stopped') {
+            const vText = data.verdict ? ` (${data.verdict})` : '';
+            showToast('success', `Camera inspection completed${vText}.`);
+            addLog(`Camera inspection completed${vText}.`, 'success');
+          }
+        }
+      };
+
       const connectWs = () => {
         const wsUrl = getApiBaseUrl().replace('http', 'ws') + '/oak/inference/ws/live';
         ws = new WebSocket(wsUrl);
+        ws.binaryType = 'blob';
         ws.onmessage = (event) => {
           try {
-            const data = JSON.parse(event.data);
             if (!isMounted) return;
+
+            if (event.data instanceof Blob) {
+              const newUrl = URL.createObjectURL(event.data);
+              if (prevBlobUrl) {
+                URL.revokeObjectURL(prevBlobUrl);
+              }
+              prevBlobUrl = activeBlobUrl;
+              activeBlobUrl = newUrl;
+
+              const pairedMeta = pendingFrameMeta;
+              pendingFrameMeta = null;
+              if (pairedMeta) {
+                applyLiveTelemetry(pairedMeta, newUrl);
+              } else if (setLastCameraFrame) {
+                setLastCameraFrame(newUrl);
+              }
+              return;
+            }
+
+            const data = JSON.parse(event.data);
             const resolvedModel = data.model;
             if (resolvedModel && !useInferenceStore.getState().activeModel) {
               useInferenceStore.getState().setActiveModel(resolvedModel);
@@ -87,29 +220,12 @@ export function useInferenceLoop({
             }
 
             if (data.sequence_completed) {
-              const seqName = String(data.sequence_name || `sequence_${String(data.sequence_index || 1).padStart(3, '0')}`);
-              const seqVerdict = String(data.verdict || data.cycle_state || 'COMPLETED').toUpperCase();
-              const orderDone = Array.isArray(data.order_done)
-                ? data.order_done.map(Number)
-                : Array.isArray(data.sequence)
-                  ? data.sequence.map((x: any) => (typeof x === 'number' ? x : Number(x?.step))).filter((n: number) => Number.isFinite(n))
-                  : [];
-              const rawSteps = Array.isArray(data.steps) && data.steps.length > 0
-                ? data.steps
-                : (useInferenceStore.getState().stats.steps || []);
-              const parsedSteps = rawSteps.map((s: any, idx: number) => ({
-                step: Number(s?.step ?? idx + 1),
-                label: String(s?.label || s?.action_query || s?.text || ''),
-                status: String(
-                  s?.status ||
-                  s?.kind ||
-                  (typeof s?.done === 'boolean'
-                    ? (s.done ? 'OK' : 'MISSING')
-                    : (orderDone.includes(Number(s?.step ?? idx + 1)) ? 'OK' : 'PENDING'))
-                ),
-                done_s: s?.done_s ?? s?.t ?? null,
-              }));
-              const stepsTotal = parsedSteps.length > 0 ? parsedSteps.length : undefined;
+              const verdictData = buildCanvasVerdictData(
+                data,
+                useInferenceStore.getState().stats.steps || [],
+                `sequence_${String(data.sequence_index || 1).padStart(3, '0')}`
+              );
+              const { sequence_name: seqName, verdict: seqVerdict, order_done: orderDone, steps_total: stepsTotal } = verdictData;
               useInferenceStore.getState().addCompletedSequence({
                 sequence_index: Number(data.sequence_index || 1),
                 sequence_name: seqName,
@@ -146,17 +262,7 @@ export function useInferenceLoop({
                   cycle_reason: data.cycle_reason || null,
                 });
               }
-              useInferenceStore.getState().setCanvasVerdict({
-                sequence_name: seqName,
-                verdict: seqVerdict,
-                order_done: orderDone,
-                steps: parsedSteps,
-                steps_done: orderDone.length,
-                steps_total: stepsTotal,
-                anomalies: Array.isArray(data.anomalies) ? data.anomalies.map(String) : undefined,
-                output_dir: data.output_dir || null,
-                created_at: Date.now(),
-              });
+              useInferenceStore.getState().setCanvasVerdict(verdictData);
               addLog(
                 `${seqName} finished (${seqVerdict})${data.output_dir ? ` -> ${data.output_dir}` : ' (not saved)'}`,
                 seqVerdict === 'ANOMALY' ? 'error' : seqVerdict === 'ABORTED' ? 'info' : 'success'
@@ -171,59 +277,16 @@ export function useInferenceLoop({
               useInferenceStore.getState().setCanvasVerdict(null);
             }
 
-            useInferenceStore.getState().setStats(data);
-
-            const frameImage = data.frame_image || (typeof data.frame === 'string' ? data.frame : undefined);
-            if (frameImage && setLastCameraFrame) {
-              setLastCameraFrame(frameImage);
-            }
-
-            const rawStatus = String(data.status || '');
-            const lowerStatus = rawStatus.toLowerCase();
-            const isTerminal =
-              lowerStatus === 'error' ||
-              lowerStatus === 'stopped' ||
-              Boolean(data.done);
-
-            const frameCount = typeof data.frame === 'number' ? data.frame : data.frame_index;
-            if (lowerStatus !== 'queued' && lowerStatus !== 'idle') {
-              if (data.metrics?.fps != null || data.fps != null) {
-                setFps(data.metrics?.fps ?? data.fps ?? 0);
-              }
-              if (frameCount != null) {
-                setFramesProcessed(frameCount);
-                const effFps = data.metrics?.fps || data.fps || 30;
-                setUptimeSeconds(Math.floor(frameCount / effFps));
-              }
-
-              if (data.video_width && data.video_height) {
-                setVideoDimensions({ width: data.video_width, height: data.video_height });
-              }
-
-              const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
-              const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
-              const incomingDetections = mapDetections(data, vw, vh);
-              if (Array.isArray(data.detections) || isTerminal) {
-                setDetections(incomingDetections);
-              }
-            }
-
-            if (isTerminal) {
-              setIsRunning(false);
-              if (lowerStatus === 'error') {
-                const errDetail = data.error || data.anomalies?.join(', ') || data.message || 'Camera inference failed';
-                showToast('error', `Inference error: ${errDetail}`);
-                addLog(`Inference stopped on error: ${errDetail}`, 'error');
-              } else if (data.done && lowerStatus !== 'stopped') {
-                const vText = data.verdict ? ` (${data.verdict})` : '';
-                showToast('success', `Camera inspection completed${vText}.`);
-                addLog(`Camera inspection completed${vText}.`, 'success');
-              }
+            if (data.has_binary_frame) {
+              pendingFrameMeta = data;
               return;
             }
+
+            applyLiveTelemetry(data);
           } catch (e) { }
         };
         ws.onclose = () => {
+          pendingFrameMeta = null;
           if (isMounted) {
             reconnectTimer = setTimeout(connectWs, 2000);
           }
@@ -232,6 +295,7 @@ export function useInferenceLoop({
       connectWs();
       return () => {
         isMounted = false;
+        if (prevBlobUrl) URL.revokeObjectURL(prevBlobUrl);
         if (reconnectTimer) clearTimeout(reconnectTimer);
         if (ws) ws.close();
       };
@@ -281,6 +345,16 @@ export function useInferenceLoop({
             const errDetail = data.error || data.anomalies?.join(', ') || data.message || 'Video inference failed';
             showToast('error', `Inference failed: ${errDetail}`);
             addLog(`Inference failed: ${errDetail}`, 'anomaly');
+          } else if (data.done && lowerStatus !== 'stopped' && data.verdict) {
+            const verdictData = buildCanvasVerdictData(
+              data,
+              useInferenceStore.getState().stats.steps || [],
+              isCameraSource ? 'Camera Recording' : 'Video'
+            );
+            useInferenceStore.getState().setCanvasVerdict(verdictData);
+            const vText = ` (${verdictData.verdict})`;
+            showToast(verdictData.verdict === 'ANOMALY' ? 'error' : 'success', `Video inference completed${vText}.`);
+            addLog(`Video inference processing completed${vText}.`, verdictData.verdict === 'ANOMALY' ? 'error' : 'success');
           }
           return;
         }
@@ -302,8 +376,20 @@ export function useInferenceLoop({
 
           if (data.status === 'completed') {
             setIsRunning(false);
-            showToast('success', 'Video inference completed.');
-            addLog('Video inference processing completed.', 'success');
+            if (data.verdict || data.final) {
+              const verdictData = buildCanvasVerdictData(
+                data,
+                useInferenceStore.getState().stats.steps || [],
+                isCameraSource ? 'Camera Recording' : 'Video'
+              );
+              useInferenceStore.getState().setCanvasVerdict(verdictData);
+              const vText = ` (${verdictData.verdict})`;
+              showToast(verdictData.verdict === 'ANOMALY' ? 'error' : 'success', `Video inference completed${vText}.`);
+              addLog(`Video inference processing completed${vText}.`, verdictData.verdict === 'ANOMALY' ? 'error' : 'success');
+            } else {
+              showToast('success', 'Video inference completed.');
+              addLog('Video inference processing completed.', 'success');
+            }
             return;
           }
 
@@ -374,6 +460,12 @@ export function useInferenceLoop({
         // release live camera inference/stream first, even if the user
         // believes it's already stopped.
         setIsStarting(true);
+        setFramesProcessed(0);
+        setFps(0);
+        setUptimeSeconds(0);
+        setDetections([]);
+        useInferenceStore.getState().resetStats();
+        resetBBoxCache();
         try { await cameraService.stopLiveInference(); } catch (e) { }
         try { await cameraService.stopStream(); } catch (e) { }
         setCameraIsStreaming?.(false);
@@ -525,6 +617,12 @@ export function useInferenceLoop({
       // Resuming inference on a loaded recording — video-service path with GPU guard
 
       (async () => {
+        setFramesProcessed(0);
+        setFps(0);
+        setUptimeSeconds(0);
+        setDetections([]);
+        useInferenceStore.getState().resetStats();
+        resetBBoxCache();
         try { await cameraService.stopLiveInference(); } catch (e) { }
         try { await cameraService.stopStream(); } catch (e) { }
         setCameraIsStreaming?.(false);

@@ -15,12 +15,13 @@ from sqlalchemy.orm import Session
 from app.dependencies import get_db
 from app.models.camera_model import Camera
 from app.services import camera_service
-from app.services.oak_camera_service import oak_camera_service
+from app.services.oak_camera_service import oak_camera_service, _depthai_device_enum_lock, classify_dai_device, _is_usb_port_path
 from app.services.realtime_log_service import realtime_log_service
 
 logger = logging.getLogger("oak-camera")
 
 router = APIRouter()
+_start_lock = asyncio.Lock()
 
 
 
@@ -33,27 +34,43 @@ class StartCameraPayload(BaseModel):
 @router.post("/start")
 async def start_camera(payload: Optional[StartCameraPayload] = None, db: Session = Depends(get_db)):
     """Connect device configured in DB and build pipeline. Never auto-creates DB rows."""
-    camera = None
-    if payload and payload.camera_id:
-        camera = db.query(Camera).filter(Camera.id == payload.camera_id).first()
-    elif payload and payload.ip_address:
-        camera = db.query(Camera).filter(Camera.ip_address == payload.ip_address).first()
+    if _start_lock.locked():
+        return {"status": "already_starting", "message": "Camera start already in progress"}
 
-    if not camera:
-        camera = camera_service.get_camera_config(db)
+    async with _start_lock:
+        camera = None
+        if payload and payload.camera_id:
+            camera = db.query(Camera).filter(Camera.id == payload.camera_id).first()
+            if not camera:
+                return {
+                    "status": "error",
+                    "error_code": "CAMERA_NOT_FOUND",
+                    "message": f"Camera ID {payload.camera_id} does not exist in database.",
+                }
+        elif payload and payload.ip_address:
+            camera = db.query(Camera).filter(Camera.ip_address == payload.ip_address).first()
 
-    if not camera or not camera.ip_address:
-        msg = "No camera configured in database. Please add and connect a camera in Camera Settings."
-        realtime_log_service.add_log("camera", "WARN", msg, "warning")
-        return {"status": "error", "error_code": "NO_CAMERA_CONFIGURED", "message": msg}
+        if not camera:
+            camera = camera_service.get_camera_config(db)
 
-    try:
-        result = await oak_camera_service.start(camera)
-        return result
-    except Exception as e:
-        logger.error(f"[API ERROR] POST /oak/start: {e}", exc_info=True)
-        realtime_log_service.add_log("camera", "CRASH", f"Start camera failed: {e}", "error")
-        raise HTTPException(status_code=500, detail=f"Failed to start camera: {e}")
+        if not camera or not camera.ip_address:
+            msg = "No camera configured in database. Please add and connect a camera in Camera Settings."
+            realtime_log_service.add_log("camera", "WARN", msg, "warning")
+            return {"status": "error", "error_code": "NO_CAMERA_CONFIGURED", "message": msg}
+
+        try:
+            result = await oak_camera_service.start(camera)
+            if isinstance(result, dict) and result.get("status") in ("started", "already_running"):
+                camera_service.set_active_camera(
+                    db,
+                    camera.id,
+                    hardware_id=result.get("hardware_id") or oak_camera_service._active_device_id,
+                )
+            return result
+        except Exception as e:
+            logger.error(f"[API ERROR] POST /oak/start: {e}", exc_info=True)
+            realtime_log_service.add_log("camera", "CRASH", f"Start camera failed: {e}", "error")
+            raise HTTPException(status_code=500, detail=f"Failed to start camera: {e}")
 
 
 @router.post("/stop")
@@ -104,19 +121,22 @@ async def stream(request: Request, session_id: Optional[str] = "live"):
     then unsubscribes cleanly without interrupting other clients.
     """
     if not oak_camera_service._is_running:
-        # Auto-start camera from database if configured
-        try:
-            from app.core.database import SessionLocal
-            db = SessionLocal()
+        # Auto-start ONLY if a camera row exists in database (cooldown prevents XLink spam)
+        last_try = getattr(stream, "_last_auto_start_attempt", 0.0)
+        if time.time() - last_try > 10.0:
+            stream._last_auto_start_attempt = time.time()
             try:
-                cam = camera_service.get_camera_config(db)
-                if cam:
-                    logger.info(f"[STREAM] Auto-starting camera ID {cam.id} ({cam.ip_address}) for stream")
-                    await oak_camera_service.start(cam)
-            finally:
-                db.close()
-        except Exception as e:
-            logger.warning(f"[STREAM] Auto-start camera failed: {e}")
+                from app.core.database import SessionLocal
+                db = SessionLocal()
+                try:
+                    cam = camera_service.get_camera_config(db)
+                    if cam:
+                        logger.info(f"[STREAM] Auto-starting DB camera ID {cam.id} ({cam.ip_address}) for stream")
+                        await oak_camera_service.start(cam)
+                finally:
+                    db.close()
+            except Exception as e:
+                logger.warning(f"[STREAM] Auto-start camera failed: {e}")
 
     if not oak_camera_service._is_running:
         return Response(
@@ -272,38 +292,60 @@ def health():
 
 @router.get("/devices")
 async def get_available_devices():
-    """Discover connected Luxonis OAK-D devices over USB and Network."""
+    """Discover connected Luxonis OAK devices separated cleanly into USB and TCP/IP."""
     devices = []
     loop = asyncio.get_running_loop()
     try:
-        raw_devices = await loop.run_in_executor(None, dai.Device.getAllAvailableDevices)
+        def _enum_devices():
+            with _depthai_device_enum_lock:
+                return dai.Device.getAllAvailableDevices()
+
+        raw_devices = await loop.run_in_executor(None, _enum_devices)
+        active_conn = oak_camera_service._active_connection_type
+        active_dev_id = oak_camera_service._active_device_id
+        active_ident = oak_camera_service._active_identifier
+        is_live = bool(oak_camera_service.is_connected and oak_camera_service._is_running)
+
         for d in raw_devices:
-            mxid = str(getattr(d, "mxid", "") or "")
-            name = str(getattr(d, "name", "") or "")
-            protocol = str(getattr(d, "protocol", "") or "")
+            is_usb, mxid, ip_or_id, display_name = classify_dai_device(d)
             state = str(getattr(d, "state", "") or "")
-            desc_name = ""
-            try:
-                desc = d.getXLinkDeviceDesc()
-                desc_name = str(getattr(desc, "name", "") or "")
-            except Exception:
-                pass
-            is_usb = "usb" in protocol.lower() or "usb" in name.lower() or "usb" in state.lower()
-            ip_val = desc_name or name or mxid
-            if not is_usb and ip_val:
-                device_name = f"OAK PoE Camera ({ip_val})"
-            elif is_usb and mxid:
-                device_name = f"OAK-D USB ({mxid[:8]})"
-            else:
-                device_name = desc_name or name or "OAK Camera"
+            conn_type = "usb" if is_usb else "ip"
+            state_upper = state.upper()
+            raw_name = str(getattr(d, "name", "") or "").strip()
+
+            is_connected_here = bool(
+                is_live
+                and active_conn == conn_type
+                and (
+                    (active_ident and ip_or_id == active_ident)
+                    or (mxid and active_dev_id and mxid == active_dev_id)
+                )
+            )
+            same_device_active = bool(
+                is_live
+                and active_conn
+                and conn_type != active_conn
+                and (
+                    (mxid and active_dev_id and mxid == active_dev_id)
+                    or (is_usb and active_conn == "ip" and not mxid and ("BOOTED" in state_upper or _is_usb_port_path(raw_name)))
+                )
+            )
+            active_info = None
+            if same_device_active or is_connected_here:
+                active_info = f"IP ({active_ident})" if active_conn == "ip" else f"USB ({active_dev_id or active_ident or 'USB'})"
 
             devices.append({
                 "mxid": mxid,
-                "name": device_name,
-                "ip_or_id": ip_val,
+                "name": display_name,
+                "ip_or_id": ip_or_id,
+                "connection_type": conn_type,
                 "protocol": "USB" if is_usb else "TCP/IP",
                 "state": state,
                 "is_usb": is_usb,
+                "is_connected_here": is_connected_here,
+                "same_device_active": same_device_active,
+                "active_connection_type": active_conn if is_live else None,
+                "active_connection_info": active_info,
             })
     except Exception as e:
         logger.warning(f"[DEVICES] Failed to enumerate DepthAI devices: {e}")
@@ -623,16 +665,20 @@ async def inference_ws(websocket: WebSocket, session_id: str):
                 )
 
             ws_result = dict(result)
+            frame_bytes: bytes | None = None
             if "_raw_frame" in ws_result:
-                import base64
                 frame = ws_result.pop("_raw_frame")
                 loop = asyncio.get_running_loop()
-                def _encode():
-                    _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
-                    return "data:image/jpeg;base64," + base64.b64encode(buf).decode()
-                ws_result["frame_image"] = await loop.run_in_executor(None, _encode)
+                def _encode() -> bytes | None:
+                    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                    return buf.tobytes() if ok else None
+                frame_bytes = await loop.run_in_executor(None, _encode)
+                if frame_bytes is not None:
+                    ws_result["has_binary_frame"] = True
 
             await websocket.send_json(ws_result)
+            if frame_bytes is not None:
+                await websocket.send_bytes(frame_bytes)
 
     except WebSocketDisconnect:
         logger.info(f"[INFERENCE WS] Client disconnected — session: {session_id} | total sent: {results_sent}")

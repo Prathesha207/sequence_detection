@@ -44,7 +44,7 @@ export function useCameraStatus(
       exposure: normalizeExposureMs(settings.exposure, prev.exposure ?? 16),
       gain: typeof settings.gain === 'number' ? Math.round(settings.gain) : prev.gain,
       iso: typeof settings.gain === 'number' ? Math.round(settings.gain) : prev.iso,
-      focus: typeof settings.focus === 'number' ? Math.round(settings.focus) : prev.focus,
+      focus: typeof settings.focus === 'number' && settings.focus >= 0 ? Math.round(settings.focus) : prev.focus,
       brightness: typeof settings.brightness === 'number' ? Math.round(settings.brightness) : prev.brightness,
       contrast: typeof settings.contrast === 'number' ? Math.round(settings.contrast) : prev.contrast,
       autoFocus: typeof settings.auto_focus === 'boolean' ? settings.auto_focus : prev.autoFocus,
@@ -64,6 +64,7 @@ export function useCameraStatus(
             id: activeCamera.id,
             sourceName: activeCamera.name || prev.sourceName,
             ipAddress: activeCamera.ip_address || '',
+            connectionType: activeCamera.connection_type || undefined,
             resolution: (activeCamera.resolution as any) || prev.resolution,
             targetFps: activeCamera.fps || prev.targetFps,
             rotationAngle: activeCamera.rotation_angle ?? prev.rotationAngle,
@@ -71,8 +72,8 @@ export function useCameraStatus(
             exposure: normalizedExposure,
             gain: activeCamera.gain ?? prev.gain,
             iso: activeCamera.gain ?? prev.iso,
-            focus: activeCamera.focus ?? prev.focus,
-            brightness: activeCamera.brightness ?? prev.brightness,
+            focus: typeof activeCamera.focus === 'number' && activeCamera.focus >= 0 ? activeCamera.focus : prev.focus,
+            brightness: typeof activeCamera.brightness === 'number' ? activeCamera.brightness : prev.brightness,
             contrast: activeCamera.contrast ?? prev.contrast,
             autoFocus: activeCamera.auto_focus ?? prev.autoFocus,
             autoExposure: activeCamera.auto_exposure ?? prev.autoExposure,
@@ -112,12 +113,17 @@ export function useCameraStatus(
         }
       } else {
         autoConnectAttemptedRef.current = true;
+        wasOnlineRef.current = false;
         setCameraConfig({
           ...DEFAULT_CAMERA_CONFIG,
           id: undefined,
           ipAddress: '',
+          connectionType: undefined,
           connected: false,
         });
+        setIsCameraDeviceActive(false);
+        setIsStreaming(false);
+        setCameraConnected(false);
       }
     } catch (err) {
       console.warn("Could not fetch camera from database (backend may still be initializing):", err);
@@ -155,10 +161,10 @@ export function useCameraStatus(
               setCameraStartingState('ready');
             }
             if (justCameOnline) {
-              if (data.camera_settings) {
+              if (data.running && data.camera_settings && typeof data.camera_id === 'number') {
                 applyBackendCameraSettings(data.camera_settings, data.camera_id);
               } else {
-                refreshCameraConfig(true);
+                void refreshCameraConfig(true);
               }
             }
             if (data.last_error) {
@@ -218,7 +224,10 @@ export function useCameraStatus(
     try {
       setCameraError(null);
       if (!isCameraDeviceActive) {
-        const startRes = await cameraService.start();
+        const startRes = await cameraService.start({
+          camera_id: cameraConfig.id,
+          ip_address: cameraConfig.ipAddress || undefined,
+        });
         if (startRes?.status === 'error') throw new Error(startRes.message || 'Camera start failed');
         if (startRes?.camera_settings) {
           applyBackendCameraSettings(startRes.camera_settings, startRes.camera_id);

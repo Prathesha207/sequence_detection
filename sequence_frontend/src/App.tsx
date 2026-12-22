@@ -3,7 +3,6 @@ import type { ThemeMode, StreamSourceType } from './types';
 import { LandingScreen } from './components/LandingScreen';
 import { lockScroll, unlockScroll } from './utils/scrollLock';
 import { Header } from './components/Header';
-import { SourceSelector } from './components/SourceSelector';
 import { DetectionCanvas } from './components/DetectionCanvas';
 import { SequenceSidebar } from './components/sequence/SequenceSidebar';
 import { CameraSettingsModal } from './components/CameraSettingsModal';
@@ -92,6 +91,7 @@ export default function App() {
     return (s?.sourceType as StreamSourceType) ?? 'uploaded-video';
   });
   const [pendingSourceSwitch, setPendingSourceSwitch] = useState<StreamSourceType | null>(null);
+  const manualOfflineRef = useRef<boolean>(false);
 
   // ─── 5. Camera Hardware ────────────────────────────────────────────
   const camera = useCameraStatus(addLog, showToast);
@@ -569,13 +569,30 @@ export default function App() {
   }, [anomalyFinal.activeDetections, inference.fps, inference.framesProcessed, inference.uptimeSeconds]);
 
   const recording = useRecording();
+  const pendingRecordedTrainingClipRef = useRef<{
+    rawUrl: string;
+    filename: string;
+    recordingPath: string | null;
+    durationSeconds: number;
+    durationFormatted: string;
+    width: number;
+    height: number;
+    sizeBytes: number;
+    sizeFormatted: string;
+  } | null>(null);
 
   const handleToggleRecording = async () => {
     if (video.cameraRecordSessionId || isRunning) return;
     if (recording.isRecording) {
       const res = await recording.stopRecording();
+      if (camera.isStreaming) {
+        camera.setIsStreaming(false);
+        try {
+          await cameraService.stopStream();
+        } catch { }
+      }
       if (res && res.filename) {
-        if (appMode === 'training' && res.session_id) {
+        if (res.session_id) {
           const rawUrl = `${getApiBaseUrl()}/video/raw/${res.session_id}`;
           const durSec = res.duration || 0;
           const mins = Math.floor(durSec / 60);
@@ -592,40 +609,28 @@ export default function App() {
                 : `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`
               : '-- MB';
 
-          const trainingStore = useTrainingStore.getState();
-          trainingStore.setSelectedDatasetVideo(rawUrl, res.filename, res.recording_path || null);
-          trainingStore.setVideoMetadata({
+          pendingRecordedTrainingClipRef.current = {
+            rawUrl,
+            filename: res.filename,
+            recordingPath: res.recording_path || null,
             durationSeconds: durSec,
             durationFormatted: durFormatted,
             width: res.width || 0,
             height: res.height || 0,
             sizeBytes,
             sizeFormatted,
-          });
-
-          // Stop live camera stream cleanly while reviewing the recorded clip
-          camera.setIsStreaming(false);
-          try {
-            await cameraService.stopStream();
-          } catch {}
-
-          showToast('success', `Recording ready for training: ${res.filename}`);
-        } else {
-          showToast('success', `Recording saved: ${res.filename}`);
+          };
         }
+        showToast('success', `Recording saved: ${res.filename}`);
+        addLog(`Camera recording saved: ${res.filename}`, 'success');
       }
     } else {
-      if (appMode === 'training') {
-        useTrainingStore.getState().setSelectedDatasetVideo(null, null);
-      }
+      pendingRecordedTrainingClipRef.current = null;
       if (!camera.isStreaming && camera.startCameraStream) {
         await camera.startCameraStream();
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
-      const fmt =
-        appMode === 'training'
-          ? 'MP4'
-          : camera.effectiveCameraConfig.recordingFormat || 'MP4';
+      const fmt = camera.effectiveCameraConfig.recordingFormat || 'MP4';
       await recording.startRecording(fmt);
     }
   };
@@ -888,6 +893,84 @@ export default function App() {
     }
   }, [pendingSourceSwitch, settingsOpen, helpOpen]);
 
+  // ─── 16. Auto-Switch Source When Camera Connects / Disconnects ────
+  const prevCamConnectedRef = useRef<boolean>(camera.effectiveCameraConfig.connected);
+  useEffect(() => {
+    const isNowConnected = Boolean(camera.effectiveCameraConfig.connected);
+    const wasConnected = prevCamConnectedRef.current;
+    prevCamConnectedRef.current = isNowConnected;
+
+    if (isNowConnected && !wasConnected) {
+      if (!manualOfflineRef.current && !isRunning && !video.customVideoUrl) {
+        setSourceType('oak-camera');
+        addLog('OAK camera connected — switched to Live Camera mode.', 'info');
+      }
+    } else if (!isNowConnected && wasConnected) {
+      manualOfflineRef.current = false;
+      if (!isRunning && sourceType === 'oak-camera' && !video.cameraRecordSessionId) {
+        setSourceType('uploaded-video');
+        addLog('Camera offline — switched to Offline Video mode.', 'info');
+      }
+    }
+  }, [camera.effectiveCameraConfig.connected, isRunning, sourceType, video.customVideoUrl, video.cameraRecordSessionId]);
+
+  const handleModeChange = (mode: 'inference' | 'training') => {
+    if (isRunning && mode === 'training') {
+      showToast('warning', 'Stop inference before switching to Training');
+      return;
+    }
+    if (recording.isRecording || recording.isSaving) {
+      showToast('warning', 'Stop recording before switching mode');
+      return;
+    }
+    if (mode === 'training' && pendingRecordedTrainingClipRef.current) {
+      const clip = pendingRecordedTrainingClipRef.current;
+      pendingRecordedTrainingClipRef.current = null;
+      const trainingStore = useTrainingStore.getState();
+      trainingStore.setSelectedDatasetVideo(clip.rawUrl, clip.filename, clip.recordingPath);
+      trainingStore.setVideoMetadata({
+        durationSeconds: clip.durationSeconds,
+        durationFormatted: clip.durationFormatted,
+        width: clip.width,
+        height: clip.height,
+        sizeBytes: clip.sizeBytes,
+        sizeFormatted: clip.sizeFormatted,
+      });
+    }
+    setAppMode(mode);
+    addLog(`Switched view mode to: ${mode.toUpperCase()}`, 'info');
+  };
+
+  const handleToggleStream = () => {
+    if (camera.isStreaming) {
+      void handleStopStream();
+    } else {
+      void camera.startCameraStream();
+    }
+  };
+
+  const handleDisconnectCamera = async () => {
+    try {
+      await cameraService.stopLiveInference().catch(() => {});
+      await cameraService.stopStream().catch(() => {});
+      await cameraService.stop().catch(() => {});
+    } finally {
+      camera.setCameraConfig((prev) => ({ ...prev, connected: false }));
+      camera.setIsCameraDeviceActive(false);
+      camera.setIsStreaming(false);
+      camera.setCameraConnected(false);
+      manualOfflineRef.current = false;
+      setSourceType('uploaded-video');
+      showToast('info', 'Camera disconnected — switched to Offline Video mode');
+      addLog('Camera disconnected • Switched to Offline Video mode.', 'info');
+    }
+  };
+
+  const handleCanvasRequestSwitchMode = (type: StreamSourceType) => {
+    manualOfflineRef.current = type === 'uploaded-video';
+    handleRequestSwitchMode(type);
+  };
+
   // ═══════════════════════════════════════════════════════════════════
   // RENDER
   // ═══════════════════════════════════════════════════════════════════
@@ -922,67 +1005,6 @@ export default function App() {
       />
 
       <div className="relative w-full max-w-[1720px] 2xl:max-w-[1920px] mx-auto px-3 sm:px-5 lg:px-6 pt-2 sm:pt-3 pb-2 sm:pb-3 flex flex-col flex-1 min-h-0 gap-2.5 sm:gap-3">
-        <SourceSelector
-          sourceType={sourceType}
-          onSourceChange={(st) => { setSourceType(st); addLog(`Stream source switched to: ${st.toUpperCase()}`, 'info'); }}
-          onRequestSwitchMode={handleRequestSwitchMode}
-          appMode={appMode}
-          onModeChange={(mode) => {
-            if (isRunning && mode === 'training') {
-              showToast('warning', 'Please stop live inference before switching to Training Studio');
-              return;
-            }
-            setAppMode(mode);
-            addLog(`Switched view mode to: ${mode.toUpperCase()}`, 'info');
-          }}
-          onStartTraining={async () => {
-            const isVideoMode = sourceType === 'uploaded-video';
-            if (isVideoMode && !selectedDatasetVideo) {
-              showToast('warning', 'Please upload a training video first');
-              return;
-            }
-            if (!trainingHyperparams.model_name.trim()) {
-              showToast('warning', 'Please enter a Training Name');
-              return;
-            }
-            if (!trainingHyperparams.prompt.trim()) {
-              showToast('warning', 'Please enter a Training Prompt');
-              return;
-            }
-            await startTraining();
-          }}
-          onStopTraining={stopTraining}
-          isTrainingRunning={isTrainingRunning}
-          isTrainingStarting={isTrainingStarting}
-          hasTrainingVideo={Boolean(selectedDatasetVideo)}
-          onClearTrainingVideo={() => setSelectedDatasetVideo(null, null)}
-          isRunning={isRunning}
-          isStarting={isStarting}
-          isRecording={recording.isRecording}
-          isSavingRecording={recording.isSaving}
-          recordingDuration={recording.recordingDuration}
-          onToggleRecording={handleToggleRecording}
-          onToggleRunning={handleToggleRunning}
-          onStopInference={handleStopInference}
-          onResumeInference={handleResumeInference}
-          isStreaming={camera.isStreaming}
-          isCameraConnected={camera.effectiveCameraConfig.connected}
-          onStartStream={camera.startCameraStream}
-          onStopStream={handleStopStream}
-
-
-          onOpenSettings={() => setSettingsOpen(true)}
-          customVideoName={video.customVideoName}
-          onCustomVideoUploaded={video.handleVideoUploaded}
-          customVideoUrl={video.customVideoUrl}
-          videoSessionId={video.videoSessionId}
-          hasActiveVideo={Boolean(video.customVideoUrl || video.customVideoName)}
-          onClearCustomVideo={handleClearCustomVideo}
-          cameraStartingState={camera.cameraStartingState}
-          cameraRecordSessionId={video.cameraRecordSessionId}
-          onClearCameraRecord={handleClearCameraRecord}
-        />
-
         <div className="w-full flex flex-col lg:flex-row items-stretch flex-1 min-h-0 gap-4">
           {appMode === 'training' ? (
             <>
@@ -999,8 +1021,16 @@ export default function App() {
                   onToggleRecording={handleToggleRecording}
                   onStartStream={camera.startCameraStream}
                   onStopStream={handleStopStream}
+                  onToggleStream={handleToggleStream}
+                  onModeChange={handleModeChange}
+                  onStartInference={handleToggleRunning}
+                  onOpenCameraSettings={() => setSettingsOpen(true)}
+                  onDisconnectCamera={handleDisconnectCamera}
                   onRetryConnection={camera.startCameraStream}
-                  onRequestSwitchMode={(type) => executeSwitchMode(type)}
+                  onRequestSwitchMode={(type) => {
+                    manualOfflineRef.current = type === 'uploaded-video';
+                    executeSwitchMode(type);
+                  }}
                   onDeployToInference={(modelName) => {
                     setAppMode('inference');
                     selectAndLoadModel(modelName, false, isCameraSource);
@@ -1036,11 +1066,15 @@ export default function App() {
                   onResumeInference={handleResumeInference}
                   isStreaming={camera.isStreaming}
                   onStopStream={handleStopStream}
+                  onToggleStream={handleToggleStream}
+                  appMode={appMode}
+                  onModeChange={handleModeChange}
+                  onDisconnectCamera={handleDisconnectCamera}
                   isRecording={recording.isRecording}
                   isSavingRecording={recording.isSaving}
                   recordingDuration={recording.recordingDuration}
                   onToggleRecording={handleToggleRecording}
-                  onRequestSwitchMode={handleRequestSwitchMode}
+                  onRequestSwitchMode={handleCanvasRequestSwitchMode}
                   fps={fps}
                   sourceType={sourceType}
                   customVideoUrl={video.customVideoUrl}
@@ -1136,6 +1170,28 @@ export default function App() {
           setSettingsOpen(false);
           void camera.refreshCameraConfig(true);
         }}
+        onCameraDeleted={(deletedId) => {
+          if (camera.cameraConfig.id === deletedId) {
+            camera.setCameraConfig((prev) => ({
+              ...prev,
+              id: undefined,
+              ipAddress: '',
+              connectionType: undefined,
+              hardwareId: undefined,
+              connected: false,
+            }));
+            camera.setIsCameraDeviceActive(false);
+            camera.setIsStreaming(false);
+            camera.setCameraConnected(false);
+          }
+          void camera.refreshCameraConfig(true);
+        }}
+        onCameraDisconnected={() => {
+          camera.setCameraConfig((prev) => ({ ...prev, connected: false }));
+          camera.setIsCameraDeviceActive(false);
+          camera.setIsStreaming(false);
+          camera.setCameraConnected(false);
+        }}
         config={camera.effectiveCameraConfig}
         isRecording={recording.isRecording || recording.isSaving}
         onSaveConfig={async (cfg) => {
@@ -1143,19 +1199,20 @@ export default function App() {
             showToast('info', 'Add and connect a camera in DB first to persist camera settings.');
             return;
           }
-          const safeFocus = (typeof cfg.focus === 'number' && cfg.focus > 0) ? cfg.focus : 120;
+          const safeFocus = (typeof cfg.focus === 'number' && cfg.focus >= 0) ? cfg.focus : 120;
           const safeCfg: typeof cfg = { ...cfg, focus: safeFocus };
           camera.setCameraConfig(safeCfg);
           try {
             const payload = {
               name: cfg.sourceName || 'OAK Camera',
               ip_address: cfg.ipAddress || undefined,
+              connection_type: cfg.connectionType,
               resolution: cfg.resolution,
               fps: cfg.targetFps,
               rotation_angle: cfg.rotationAngle ?? 0,
               control_mode: cfg.controlMode ?? 'auto',
               exposure: cfg.exposure,
-              gain: cfg.iso ?? cfg.gain,
+              gain: cfg.gain ?? cfg.iso,
               focus: safeFocus,
               brightness: cfg.brightness,
               contrast: cfg.contrast,
@@ -1192,6 +1249,17 @@ export default function App() {
           const targetFps = targetConfig.targetFps || 30;
           const targetResolution = targetConfig.resolution || '1920x1080';
           const ipAddress = targetConfig.ipAddress || '';
+          const isSameActiveCamera = Boolean(
+            camera.cameraConfig.connected &&
+            camera.cameraConfig.id &&
+            targetConfig.id &&
+            camera.cameraConfig.id === targetConfig.id
+          );
+          const wasOtherCameraLive = Boolean(
+            camera.cameraConfig.connected &&
+            camera.cameraConfig.id &&
+            (!targetConfig.id || camera.cameraConfig.id !== targetConfig.id)
+          );
 
           addLog(`Saving & connecting OAK camera at ${ipAddress || 'USB'} [${targetResolution} @ ${targetFps}fps]...`, 'info');
 
@@ -1200,6 +1268,8 @@ export default function App() {
             const payload = {
               name: targetConfig.sourceName || 'OAK Camera',
               ip_address: ipAddress || undefined,
+              connection_type: targetConfig.connectionType,
+              hardware_id: targetConfig.hardwareId,
               resolution: targetResolution,
               fps: targetFps,
               rotation_angle: targetConfig.rotationAngle ?? 0,
@@ -1211,7 +1281,7 @@ export default function App() {
               contrast: targetConfig.contrast,
               auto_focus: targetConfig.autoFocus,
               auto_exposure: targetConfig.autoExposure ?? true,
-              is_enabled: true,
+              is_enabled: wasOtherCameraLive ? undefined : true,
             };
 
             const savedCamera = targetConfig.id
@@ -1220,24 +1290,19 @@ export default function App() {
 
             const updatedId = savedCamera?.id || targetConfig.id;
 
-            camera.setCameraConfig((prev) => ({
-              ...prev,
-              ...targetConfig,
-              id: updatedId,
-              targetFps,
-              resolution: targetResolution,
-            }));
-
-            // 2. Stop running stream/pipeline if already active to rebuild cleanly with new resolution & FPS
-            try {
-              await cameraService.stopLiveInference();
-            } catch { }
-            try {
-              await cameraService.stopStream();
-            } catch { }
-            try {
-              await cameraService.stop();
-            } catch { }
+            // 2. When reconnecting the same active camera, stop running stream/pipeline first to rebuild cleanly.
+            //    When switching to a different camera row, let backend check same-hardware conflict before stopping!
+            if (isSameActiveCamera) {
+              try {
+                await cameraService.stopLiveInference();
+              } catch { }
+              try {
+                await cameraService.stopStream();
+              } catch { }
+              try {
+                await cameraService.stop();
+              } catch { }
+            }
 
             // 3. Connect & start pipeline with updated camera settings
             const startRes = await cameraService.start({
@@ -1248,6 +1313,15 @@ export default function App() {
             if (startRes?.status === 'error') {
               throw new Error(startRes.message || 'Camera failed to connect');
             }
+
+            camera.setCameraConfig((prev) => ({
+              ...prev,
+              ...targetConfig,
+              id: updatedId,
+              hardwareId: startRes?.hardware_id || savedCamera?.hardware_id || targetConfig.hardwareId,
+              targetFps,
+              resolution: targetResolution,
+            }));
 
             camera.setIsCameraDeviceActive(true);
 
@@ -1265,9 +1339,11 @@ export default function App() {
             addLog(`OAK Camera connected successfully [${targetResolution} @ ${targetFps} FPS]`, 'success');
           } catch (err: any) {
             console.error('Camera connection error:', err);
-            camera.setIsCameraDeviceActive(false);
-            camera.setIsStreaming(false);
-            camera.setCameraConnected(false);
+            if (!wasOtherCameraLive) {
+              camera.setIsCameraDeviceActive(false);
+              camera.setIsStreaming(false);
+              camera.setCameraConnected(false);
+            }
             showToast('error', err.message || 'Failed to connect to camera');
             addLog(`Failed to connect to camera: ${err.message || 'Unknown error'}`, 'error');
             throw err;

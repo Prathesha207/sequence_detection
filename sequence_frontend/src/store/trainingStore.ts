@@ -140,7 +140,7 @@ function writeSessionValue(key: string, value: string | null): void {
 
 function loadSavedAppMode(): 'inference' | 'training' {
   const saved = readSessionValue(APP_MODE_KEY);
-  return saved === 'inference' ? 'inference' : 'training';
+  return saved === 'training' ? 'training' : 'inference';
 }
 
 function loadSavedTrainingTab(): TrainingViewTab {

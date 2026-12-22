@@ -1,5 +1,6 @@
 # app/services/camera_service.py
 
+import ipaddress
 from sqlalchemy.orm import Session
 from fastapi import HTTPException
 
@@ -19,11 +20,34 @@ logger = setup_logger("camera-service")
 # CAMERA CRUD
 # =========================================================
 
+def _infer_connection_type(ip_address: str | None, explicit: str | None = None) -> str:
+    if explicit in ("usb", "ip"):
+        return explicit
+    val = (ip_address or "").strip()
+    if not val or val.lower() in {"usb", "auto"}:
+        return "usb"
+    try:
+        ipaddress.ip_address(val)
+        return "ip"
+    except ValueError:
+        pass
+    if "." in val or ":" in val:
+        return "ip"
+    return "usb"
+
+
 def create_camera(db: Session, data: CameraCreate):
     try:
         logger.info("[CREATE_CAMERA] Called")
 
         camera = Camera(**data.model_dump())
+        camera.connection_type = _infer_connection_type(
+            camera.ip_address, getattr(data, "connection_type", None)
+        )
+
+        # Single active camera rule: creating an enabled camera clears previous active flag
+        if camera.is_enabled:
+            db.query(Camera).update({"is_enabled": False})
 
         # Apply control mode rules
         if camera.control_mode == "auto":
@@ -35,7 +59,7 @@ def create_camera(db: Session, data: CameraCreate):
             camera.auto_exposure = False
             camera.auto_focus = False
         else:
-            if camera.focus is None or camera.focus <= 0:
+            if camera.focus is None or camera.focus < 0:
                 camera.focus = 120
             camera.auto_exposure = False
             camera.auto_focus = False
@@ -94,6 +118,15 @@ def update_camera_partial(db: Session, camera_id: int, data: CameraUpdate):
         for key, value in update_data.items():
             setattr(camera, key, value)
 
+        if "ip_address" in update_data or "connection_type" in update_data or not camera.connection_type:
+            camera.connection_type = _infer_connection_type(
+                camera.ip_address,
+                update_data.get("connection_type") if "connection_type" in update_data else camera.connection_type,
+            )
+
+        if update_data.get("is_enabled") is True:
+            db.query(Camera).filter(Camera.id != camera_id).update({"is_enabled": False})
+
         # Apply control mode AFTER update
         if camera.control_mode == "auto":
             camera.exposure = 16.0
@@ -104,13 +137,13 @@ def update_camera_partial(db: Session, camera_id: int, data: CameraUpdate):
             camera.auto_exposure = False
             camera.auto_focus = False
         elif camera.control_mode == "manual":
-            if camera.focus is None or camera.focus <= 0:
+            if camera.focus is None or camera.focus < 0:
                 camera.focus = 120
             camera.auto_exposure = False
             camera.auto_focus = False
         elif camera.exposure is not None or camera.gain is not None or camera.focus is not None:
             camera.control_mode = "manual"
-            if camera.focus is None or camera.focus <= 0:
+            if camera.focus is None or camera.focus < 0:
                 camera.focus = 120
             if camera.auto_exposure is None:
                 camera.auto_exposure = False
@@ -162,15 +195,24 @@ def update_camera_partial(db: Session, camera_id: int, data: CameraUpdate):
         )
         raise HTTPException(status_code=500, detail=f"Failed to update camera: {e}")
 
+def set_active_camera(db: Session, camera_id: int, hardware_id: str | None = None):
+    """Mark one camera as active (is_enabled=True) and disable all others."""
+    camera = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not camera:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    db.query(Camera).filter(Camera.id != camera_id).update({"is_enabled": False})
+    camera.is_enabled = True
+    hw = (hardware_id or "").strip()
+    if hw and camera.hardware_id != hw:
+        camera.hardware_id = hw
+    db.commit()
+    db.refresh(camera)
+    return camera
+
+
 def enable_camera(db: Session, camera_id: int):
     try:
-        camera = db.query(Camera).filter(Camera.id == camera_id).first()
-        if not camera:
-            raise HTTPException(status_code=404, detail="Camera not found")
-
-        camera.is_enabled = True
-        db.commit()
-        db.refresh(camera)
+        camera = set_active_camera(db, camera_id)
         realtime_log_service.add_log(
             "camera",
             "CAMERA",
@@ -229,6 +271,20 @@ def delete_camera(db: Session, camera_id: int):
         camera = db.query(Camera).filter(Camera.id == camera_id).first()
         if not camera:
             raise HTTPException(status_code=404, detail="Camera not found")
+
+        # Stop hardware & stream ONLY if the deleted camera is currently active
+        try:
+            from app.services.oak_camera_service import oak_camera_service
+            active_id = getattr(oak_camera_service, "_active_camera_id", None)
+            is_active_hw = (
+                active_id == camera_id
+                or (active_id is None and camera.is_enabled and (oak_camera_service.is_connected or oak_camera_service._is_running))
+            )
+            if is_active_hw:
+                logger.info(f"[DELETE_CAMERA] Stopping active camera ID {camera_id} hardware & stream")
+                oak_camera_service.stop_sync()
+        except Exception as stop_err:
+            logger.warning(f"[DELETE_CAMERA] Error stopping camera hardware: {stop_err}")
 
         db.delete(camera)
         db.commit()
@@ -330,7 +386,7 @@ def update_basic_config(db: Session, data: BasicConfigUpdate):
             camera.auto_exposure = False
             camera.auto_focus = False
         elif camera.control_mode == "manual":
-            if camera.focus is None or camera.focus <= 0:
+            if camera.focus is None or camera.focus < 0:
                 camera.focus = 120
             camera.auto_exposure = False
             camera.auto_focus = False

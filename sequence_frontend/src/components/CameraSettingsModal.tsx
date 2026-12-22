@@ -28,12 +28,16 @@ interface CameraSettingsModalProps {
   isRecording?: boolean;
   onSaveConfig: (newConfig: CameraConfig) => void;
   onReconnect: (configToConnect?: CameraConfig) => Promise<void> | void;
+  onCameraDeleted?: (deletedId: number) => void;
+  onCameraDisconnected?: () => void;
 }
 
 interface SavedCameraRow {
   id: number;
   name: string;
   ip_address: string;
+  connection_type?: 'usb' | 'ip' | null;
+  hardware_id?: string | null;
   resolution?: string;
   fps?: number;
   is_enabled?: boolean;
@@ -54,9 +58,21 @@ interface HwDevice {
   name: string;
   ip_or_id: string;
   is_usb: boolean;
+  connection_type?: 'usb' | 'ip';
+  is_connected_here?: boolean;
+  same_device_active?: boolean;
+  active_connection_type?: 'usb' | 'ip' | null;
+  active_connection_info?: string | null;
 }
 
-const isUsbAddress = (ip?: string) => !ip || ip.toLowerCase().includes('usb') || /^[0-9a-f-]{8,}$/i.test(ip || '');
+const isIpv4OrHostIp = (val?: string) => Boolean(val && /^\d{1,3}(\.\d{1,3}){3}$/.test(val.trim()));
+const isUsbAddress = (ip?: string, connectionType?: string | null) => {
+  if (connectionType === 'usb') return true;
+  if (connectionType === 'ip') return false;
+  if (!ip) return true;
+  if (isIpv4OrHostIp(ip)) return false;
+  return ip.toLowerCase().includes('usb') || /^[0-9a-f-]{8,}$/i.test(ip.trim());
+};
 
 export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
   isOpen,
@@ -65,19 +81,24 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
   isRecording = false,
   onSaveConfig,
   onReconnect,
+  onCameraDeleted,
+  onCameraDisconnected,
 }) => {
   const [localConfig, setLocalConfig] = useState<CameraConfig>({
     ...config,
-    focus: (typeof config?.focus === 'number' && config.focus > 0) ? config.focus : 120,
+    focus: (typeof config?.focus === 'number' && config.focus >= 0) ? config.focus : 120,
   });
   const [activeTab, setActiveTab] = useState<'stream' | 'image' | 'oak'>('stream');
 
   const [savedCameras, setSavedCameras] = useState<SavedCameraRow[]>([]);
-  const [, setHwDevices] = useState<HwDevice[]>([]);
+  const [hwDevices, setHwDevices] = useState<HwDevice[]>([]);
   const [isScanning, setIsScanning] = useState(false);
+  const [scanScope, setScanScope] = useState<'usb' | 'ip' | 'all' | null>(null);
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [isLoadingList, setIsLoadingList] = useState(false);
 
   const [connectingId, setConnectingId] = useState<number | 'new' | null>(null);
+  const [isDisconnecting, setIsDisconnecting] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [activeCameraId, setActiveCameraId] = useState<number | null>(null);
 
@@ -102,22 +123,21 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
   const onReconnectRef = useRef(onReconnect);
   onReconnectRef.current = onReconnect;
 
-  // Load saved cameras + hardware scan & hydrate localConfig with saved DB values
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (hydrateForm: boolean = true) => {
     setIsLoadingList(true);
     try {
       const cameras = await cameraService.checkCamera().catch(() => []);
       if (Array.isArray(cameras)) {
         setSavedCameras(cameras);
-        // Find matching camera in DB
         const targetId = config?.id;
         const matched = (targetId ? cameras.find((c: any) => c.id === targetId) : null) || cameras.find((c: any) => c.is_enabled) || cameras[0];
-        if (matched) {
+        if (matched && hydrateForm) {
           setLocalConfig((prev) => ({
             ...prev,
             id: matched.id,
             sourceName: matched.name || prev.sourceName,
-            ipAddress: matched.ip_address || prev.ipAddress,
+            ipAddress: matched.ip_address || '',
+            connectionType: matched.connection_type || (isUsbAddress(matched.ip_address, matched.connection_type) ? 'usb' : 'ip'),
             resolution: (matched.resolution as any) || prev.resolution || '1920x1080',
             targetFps: matched.fps || prev.targetFps || 30,
             rotationAngle: matched.rotation_angle ?? prev.rotationAngle ?? 0,
@@ -125,7 +145,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
             exposure: typeof matched.exposure === 'number' ? matched.exposure : (prev.exposure ?? 16),
             gain: typeof matched.gain === 'number' ? matched.gain : (prev.gain ?? 400),
             iso: typeof matched.gain === 'number' ? matched.gain : (prev.iso ?? 400),
-            focus: typeof matched.focus === 'number' && matched.focus > 0 ? matched.focus : (prev.focus && prev.focus > 0 ? prev.focus : 120),
+            focus: typeof matched.focus === 'number' && matched.focus >= 0 ? matched.focus : (typeof prev.focus === 'number' && prev.focus >= 0 ? prev.focus : 120),
             brightness: typeof matched.brightness === 'number' ? matched.brightness : (prev.brightness ?? 0),
             contrast: typeof matched.contrast === 'number' ? matched.contrast : (prev.contrast ?? 50),
             autoFocus: typeof matched.auto_focus === 'boolean' ? matched.auto_focus : false,
@@ -135,6 +155,17 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
           if (matched.id) {
             setActiveCameraId(matched.id);
           }
+        } else if (!matched) {
+          setActiveCameraId(null);
+          if (hydrateForm) {
+            setLocalConfig((prev) => ({
+              ...prev,
+              id: undefined,
+              ipAddress: '',
+              connectionType: undefined,
+              connected: false,
+            }));
+          }
         }
       }
     } finally {
@@ -142,36 +173,60 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
     }
   }, [config?.id]);
 
-  const scanUsbDevices = useCallback(async () => {
+  const usbDevices = hwDevices.filter((d) => d.is_usb || d.connection_type === 'usb');
+  const ipDevices = hwDevices.filter((d) => !d.is_usb && d.connection_type !== 'usb');
+
+  const scanDevices = useCallback(async (scope: 'usb' | 'ip' | 'all' = 'all') => {
     setIsScanning(true);
+    setScanScope(scope);
+    if (scope !== 'all') {
+      setScanNotice(null);
+    }
     try {
       const devices = await cameraService.getAvailableDevices().catch(() => []);
       const list: HwDevice[] = Array.isArray(devices) ? devices : [];
       setHwDevices(list);
-      const usb = list.find((d) => d.is_usb) || null;
-      const net = list.find((d) => !d.is_usb) || null;
-      setDetectedUsb(usb);
-      if (!usb && net) {
-        setNewType('ip');
-        if (!newIp.trim()) setNewIp(net.ip_or_id || net.name);
-        if (!newName.trim()) setNewName(net.name || `OAK IP Camera (${net.ip_or_id})`);
+
+      const usbList = list.filter((d) => d.is_usb || d.connection_type === 'usb');
+      const netList = list.filter((d) => !d.is_usb && d.connection_type !== 'usb');
+
+      setDetectedUsb((prev) => {
+        if (prev && usbList.some((u) => (u.mxid || u.ip_or_id) === (prev.mxid || prev.ip_or_id))) {
+          return usbList.find((u) => (u.mxid || u.ip_or_id) === (prev.mxid || prev.ip_or_id)) || null;
+        }
+        return usbList[0] || null;
+      });
+
+      if (scope === 'usb') {
+        if (usbList.length === 0) {
+          setScanNotice('No USB OAK camera detected. Check USB 3.0 cable/power (IP/PoE cameras are shown on the IP / PoE tab).');
+        }
+        return usbList[0] || null;
       }
-      return usb || net;
+
+      if (scope === 'ip') {
+        if (netList.length === 0) {
+          setScanNotice('No PoE/IP OAK camera discovered on the local subnet. You can still enter a static IP manually below.');
+        }
+        return netList[0] || null;
+      }
+
+      return usbList[0] || netList[0] || null;
     } finally {
       setIsScanning(false);
+      setScanScope(null);
     }
-  }, [newIp, newName]);
+  }, []);
 
-  const isDeviceAlreadyConfigured = (dev?: HwDevice | null, ipStr?: string) => {
-    const target = (ipStr || dev?.ip_or_id || dev?.mxid || dev?.name || '').trim().toLowerCase();
+  const isDeviceAlreadyConfigured = (dev?: HwDevice | null, ipStr?: string, mode?: 'usb' | 'ip') => {
+    const target = (ipStr || dev?.ip_or_id || dev?.mxid || '').trim().toLowerCase();
     if (!target) return false;
     return savedCameras.some((c) => {
+      const cUsb = isUsbAddress(c.ip_address, c.connection_type);
+      if (mode === 'usb' && !cUsb) return false;
+      if (mode === 'ip' && cUsb) return false;
       const cIp = (c.ip_address || '').trim().toLowerCase();
-      const cName = (c.name || '').trim().toLowerCase();
-      return (
-        (cIp && (cIp === target || target.includes(cIp) || cIp.includes(target))) ||
-        (cName && (cName === target || target.includes(cName) || cName.includes(target)))
-      );
+      return Boolean(cIp && (cIp === target || (!isIpv4OrHostIp(target) && (target.includes(cIp) || cIp.includes(target)))));
     });
   };
 
@@ -180,6 +235,8 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
       setNewName('');
       setNewIp('');
       setDetectedUsb(null);
+      setHwDevices([]);
+      setScanNotice(null);
       setErrorMessage(null);
       setErrorCameraId(null);
       return;
@@ -187,50 +244,63 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
     setLocalConfig({
       ...config,
       targetFps: config.targetFps || 30,
-      focus: (typeof config.focus === 'number' && config.focus > 0) ? config.focus : 120,
+      focus: (typeof config.focus === 'number' && config.focus >= 0) ? config.focus : 120,
     });
     if (config.connected && config.id) {
       setActiveCameraId(typeof config.id === 'number' ? config.id : parseInt(String(config.id), 10) || null);
     } else {
       setActiveCameraId(null);
     }
-    refreshAll();
-    scanUsbDevices();
+    void refreshAll(true);
+    void scanDevices('all');
     void fetchTrainingConfig();
-  }, [isOpen, config.connected, config.id, refreshAll, scanUsbDevices, fetchTrainingConfig, config]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (config.connected && config.id) {
+      setActiveCameraId(typeof config.id === 'number' ? config.id : parseInt(String(config.id), 10) || null);
+    } else if (!config.connected) {
+      setActiveCameraId(null);
+    }
+  }, [isOpen, config.connected, config.id]);
 
   // Connect to a SAVED camera row
   const handleConnectSaved = async (row: SavedCameraRow) => {
-
     setConnectingId(row.id);
     setErrorMessage(null);
     setErrorCameraId(null);
+    const connType: 'usb' | 'ip' = isUsbAddress(row.ip_address, row.connection_type) ? 'usb' : 'ip';
     const updated: CameraConfig = {
       ...localConfig,
       id: row.id,
       sourceName: row.name,
       ipAddress: row.ip_address,
+      connectionType: connType,
+      hardwareId: row.hardware_id || undefined,
       resolution: (row.resolution as any) || localConfig.resolution || '1920x1080',
       targetFps: row.fps || localConfig.targetFps || 30,
       controlMode: row.control_mode || localConfig.controlMode || 'manual',
       exposure: typeof row.exposure === 'number' ? row.exposure : (localConfig.exposure ?? 16),
       gain: typeof row.gain === 'number' ? row.gain : (localConfig.gain ?? 400),
       iso: typeof row.gain === 'number' ? row.gain : (localConfig.iso ?? 400),
-      focus: typeof row.focus === 'number' && row.focus > 0 ? row.focus : ((localConfig.focus && localConfig.focus > 0) ? localConfig.focus : 120),
+      focus: typeof row.focus === 'number' && row.focus >= 0 ? row.focus : ((typeof localConfig.focus === 'number' && localConfig.focus >= 0) ? localConfig.focus : 120),
       brightness: typeof row.brightness === 'number' ? row.brightness : (localConfig.brightness ?? 0),
       contrast: typeof row.contrast === 'number' ? row.contrast : (localConfig.contrast ?? 50),
       autoFocus: typeof row.auto_focus === 'boolean' ? row.auto_focus : false,
       autoExposure: typeof row.auto_exposure === 'boolean' ? row.auto_exposure : false,
       connected: true,
     };
-    setLocalConfig(updated);
     try {
       await onReconnectRef.current(updated);
+      setLocalConfig(updated);
       setActiveCameraId(row.id);
       setErrorMessage(null);
       setErrorCameraId(null);
+      await refreshAll(false);
+      void scanDevices('all');
     } catch (err: any) {
-      setActiveCameraId(null);
       setErrorCameraId(row.id);
       setErrorMessage(err?.message || 'Failed to connect to camera device');
     } finally {
@@ -238,17 +308,65 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
     }
   };
 
+  // Disconnect currently live camera cleanly (allows switching cables/USB vs IP intentionally)
+  const handleDisconnectActive = async () => {
+    setIsDisconnecting(true);
+    setErrorMessage(null);
+    setErrorCameraId(null);
+    try {
+      await cameraService.stopLiveInference().catch(() => {});
+      await cameraService.stopStream().catch(() => {});
+      await cameraService.stop().catch(() => {});
+      setActiveCameraId(null);
+      setLocalConfig((prev) => ({ ...prev, connected: false }));
+      onCameraDisconnected?.();
+      await refreshAll(false);
+      void scanDevices('all');
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to disconnect camera');
+    } finally {
+      setIsDisconnecting(false);
+    }
+  };
+
   // Direct one-click delete without confirm popup
   const handleDelete = async (row: SavedCameraRow) => {
-
     setDeletingId(row.id);
     try {
       await cameraService.deleteCamera(row.id);
       setSavedCameras((prev) => prev.filter((c) => c.id !== row.id));
-      if (activeCameraId === row.id) {
+      const wasActiveOrSelected = activeCameraId === row.id || localConfig.id === row.id;
+      if (wasActiveOrSelected) {
         setActiveCameraId(null);
-        try { await cameraService.stopStream(); } catch {}
-        try { await cameraService.stop(); } catch {}
+        setLocalConfig((prev) => ({
+          ...prev,
+          id: undefined,
+          ipAddress: '',
+          connectionType: undefined,
+          connected: false,
+        }));
+        setHwDevices((prev) =>
+          prev.map((d) => ({
+            ...d,
+            same_device_active: false,
+            is_connected_here: false,
+            active_connection_type: null,
+            active_connection_info: null,
+          }))
+        );
+        setDetectedUsb((prev) =>
+          prev
+            ? {
+                ...prev,
+                same_device_active: false,
+                is_connected_here: false,
+                active_connection_type: null,
+                active_connection_info: null,
+              }
+            : null
+        );
+        onCameraDeleted?.(row.id);
+        void scanDevices('all');
       }
       if (errorCameraId === row.id) {
         setErrorCameraId(null);
@@ -261,55 +379,80 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
     }
   };
 
-  // Detect USB device
+  // Detect USB device strictly
   const handleDetectUsb = async () => {
-
     setErrorMessage(null);
-    const usb = await scanUsbDevices();
+    const usb = await scanDevices('usb');
     if (usb && !newName.trim()) {
-      setNewName(usb.name || 'Luxonis OAK-D Pro (USB 3.0)');
+      setNewName(usb.name || 'Luxonis OAK USB Camera');
     }
   };
 
-  // Create + connect new camera
+  // Scan local subnet for IP/PoE devices strictly
+  const handleScanNetwork = async () => {
+    setErrorMessage(null);
+    const net = await scanDevices('ip');
+    if (net) {
+      if (!newIp.trim()) setNewIp(net.ip_or_id || net.mxid || '');
+      if (!newName.trim()) setNewName(net.name || `OAK IP Camera (${net.ip_or_id})`);
+    }
+  };
+
+  // Create + connect new camera (rolls back DB row if initial hardware connect fails)
   const handleAddAndConnect = async () => {
-    const ipAddress = newType === 'usb' ? (detectedUsb?.ip_or_id || 'usb') : newIp.trim();
+    const selectedIpDev = ipDevices.find((d) => (d.ip_or_id || '').trim() === newIp.trim()) || null;
+    const hwId = (newType === 'usb' ? detectedUsb?.mxid : selectedIpDev?.mxid) || undefined;
+    const ipAddress = newType === 'usb' ? (detectedUsb?.ip_or_id || detectedUsb?.mxid || '') : newIp.trim();
     const name = newName.trim() || (newType === 'usb' ? (detectedUsb?.name || 'USB OAK Camera') : `IP Camera (${newIp.trim()})`);
+
+    if (newType === 'usb' && !ipAddress) {
+      setErrorMessage('No USB OAK device detected. Plug in the USB camera and click Scan USB first.');
+      return;
+    }
 
     if (newType === 'ip' && !newIp.trim()) {
       setErrorMessage('Please enter a valid IP address or hostname');
       return;
     }
 
-
     setConnectingId('new');
     setErrorMessage(null);
     setErrorCameraId(null);
+    let createdId: number | undefined;
     try {
       const payload: CameraData = {
         name,
         ip_address: ipAddress,
+        connection_type: newType,
+        hardware_id: hwId,
         resolution: localConfig.resolution || '1920x1080',
         fps: localConfig.targetFps || 30,
-        control_mode: 'auto',
+        control_mode: localConfig.controlMode || 'auto',
       };
       const saved = await cameraService.createCamera(payload);
+      createdId = saved?.id;
       const updated: CameraConfig = {
         ...localConfig,
-        id: saved?.id,
+        id: createdId,
         sourceName: name,
         ipAddress,
+        connectionType: newType,
+        hardwareId: hwId,
         connected: true,
       };
-      setLocalConfig(updated);
       await onReconnectRef.current(updated);
-      setActiveCameraId(saved?.id ?? null);
-      await refreshAll();
+      setLocalConfig(updated);
+      setActiveCameraId(createdId ?? null);
+      await refreshAll(true);
+      void scanDevices('all');
       setNewName('');
       setNewIp('');
+      setScanNotice(null);
       setErrorMessage(null);
     } catch (err: any) {
-      setActiveCameraId(null);
+      if (createdId) {
+        try { await cameraService.deleteCamera(createdId); } catch { }
+      }
       setErrorMessage(err?.message || 'Failed to connect to camera device');
     } finally {
       setConnectingId(null);
@@ -321,7 +464,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
 
     const finalConfig: CameraConfig = {
       ...localConfig,
-      focus: (typeof localConfig.focus === 'number' && localConfig.focus > 0) ? localConfig.focus : 120,
+      focus: (typeof localConfig.focus === 'number' && localConfig.focus >= 0) ? localConfig.focus : 120,
     };
     onSaveConfig(finalConfig);
     onClose();
@@ -376,7 +519,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
           <button
             key={tab}
             onClick={() => {
-          
+
               setActiveTab(tab);
             }}
             className={`pb-1 px-2.5 text-xs font-bold border-b-2 transition-all cursor-pointer ${activeTab === tab
@@ -408,7 +551,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                           type="button"
                           disabled={isRecording}
                           onClick={() => {
-                        
+
                             setLocalConfig({ ...localConfig, resolution: res });
                           }}
                           className={`flex-1 py-1 px-2 rounded-md text-[11px] font-bold transition-all cursor-pointer text-center whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${isSelected
@@ -451,7 +594,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-bold text-[var(--text-secondary)]">Recording Video Format</span>
                     <span className="text-[10px] font-semibold text-[var(--accent-pond)]">
-                      {(localConfig.recordingFormat || 'MP4') === 'MP4' 
+                      {(localConfig.recordingFormat || 'MP4') === 'MP4'
                         ? 'MP4 container • H.264 web/universal codec'
                         : (localConfig.recordingFormat || 'MP4') === 'AVI'
                           ? 'AVI container • MJPEG analytical codec'
@@ -471,7 +614,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                           type="button"
                           disabled={isRecording}
                           onClick={() => {
-                        
+
                             setLocalConfig({ ...localConfig, recordingFormat: fmt.id });
                           }}
                           className={`flex-1 py-1 px-2 rounded-md text-[11px] font-bold transition-all cursor-pointer text-center whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${isSelected
@@ -559,8 +702,8 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                     type="button"
                     disabled={isRecording}
                     onClick={() => {
-                  
                       setNewType('usb');
+                      setScanNotice(null);
                       setErrorMessage(null);
                     }}
                     className={`px-2.5 py-0.5 rounded-md text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${newType === 'usb'
@@ -574,8 +717,8 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                     type="button"
                     disabled={isRecording}
                     onClick={() => {
-                  
                       setNewType('ip');
+                      setScanNotice(null);
                       setErrorMessage(null);
                     }}
                     className={`px-2.5 py-0.5 rounded-md text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${newType === 'ip'
@@ -605,61 +748,98 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
 
               {/* Interface Details: Compact */}
               {(() => {
+                const selectedIpDev = ipDevices.find((d) => (d.ip_or_id || '').trim() === newIp.trim()) || null;
+                const currentDev = newType === 'usb' ? detectedUsb : selectedIpDev;
                 const isCurrentAdded = newType === 'usb'
-                  ? isDeviceAlreadyConfigured(detectedUsb)
-                  : isDeviceAlreadyConfigured(null, newIp);
+                  ? isDeviceAlreadyConfigured(detectedUsb, undefined, 'usb')
+                  : isDeviceAlreadyConfigured(null, newIp, 'ip');
+                const activeRow = savedCameras.find((c) => activeCameraId === c.id && Boolean(config.connected)) || null;
+                const activeMatchesSameHw = Boolean(
+                  currentDev &&
+                  activeRow &&
+                  ((currentDev.mxid && activeRow.hardware_id && currentDev.mxid === activeRow.hardware_id) ||
+                    Boolean(currentDev.same_device_active))
+                );
+                const isSameDeviceBlocked = Boolean(currentDev?.same_device_active || activeMatchesSameHw);
+                const conflictBannerMsg = isSameDeviceBlocked
+                  ? `Already live via ${currentDev?.active_connection_info || (activeRow ? (isUsbAddress(activeRow.ip_address, activeRow.connection_type) ? 'USB' : `IP (${activeRow.ip_address})`) : 'other cable')} — disconnect it first.`
+                  : null;
 
                 return (
                   <>
                     {newType === 'usb' ? (
-                      <div className="p-2 rounded-lg bg-[var(--bg-card-subtle)] border border-[var(--border-color)] flex items-center justify-between gap-2.5">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <div className="w-6 h-6 rounded-md bg-[var(--bg-card)] border border-[var(--border-color)] flex items-center justify-center text-[var(--accent-pond)] shrink-0">
-                            <Usb className="w-3.5 h-3.5" />
-                          </div>
-                          <div className="min-w-0">
-                            {detectedUsb ? (
-                              <>
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-xs font-bold text-[var(--text-primary)] truncate">
-                                    {detectedUsb.name}
+                      <div className="space-y-1.5">
+                        <div className="p-2 rounded-lg bg-[var(--bg-card-subtle)] border border-[var(--border-color)] flex items-center justify-between gap-2.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-6 h-6 rounded-md bg-[var(--bg-card)] border border-[var(--border-color)] flex items-center justify-center text-[var(--accent-pond)] shrink-0">
+                              <Usb className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="min-w-0">
+                              {detectedUsb ? (
+                                <>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-xs font-bold text-[var(--text-primary)] truncate">
+                                      {detectedUsb.name}
+                                    </span>
+                                    <span className={`px-1.5 py-0.2 rounded text-[8px] font-mono font-bold border ${isSameDeviceBlocked
+                                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30'
+                                      : isCurrentAdded
+                                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                                        : 'bg-[var(--accent-main)]/15 text-[var(--accent-main)] border-[var(--accent-main)]/30'}`}>
+                                      {isSameDeviceBlocked ? 'IN USE' : isCurrentAdded ? 'CONFIGURED' : 'READY'}
+                                    </span>
+                                  </div>
+                                  <span className="text-[9px] text-[var(--text-muted)] font-mono block truncate">
+                                    {detectedUsb.mxid ? `MXID: ${detectedUsb.mxid}` : `Port: ${detectedUsb.ip_or_id}`}
                                   </span>
-                                  <span className={`px-1.5 py-0.2 rounded text-[8px] font-mono font-bold border ${isCurrentAdded
-                                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
-                                    : 'bg-[var(--accent-main)]/15 text-[var(--accent-main)] border-[var(--accent-main)]/30'}`}>
-                                    {isCurrentAdded ? 'CONFIGURED' : 'READY'}
+                                </>
+                              ) : (
+                                <div>
+                                  <span className="text-xs font-bold text-[var(--text-primary)] block">
+                                    No USB Device Detected
+                                  </span>
+                                  <span className="text-[9px] text-[var(--text-muted)]">
+                                    Plug in USB camera and click Scan
                                   </span>
                                 </div>
-                                <span className="text-[9px] text-[var(--text-muted)] font-mono block truncate">
-                                  {detectedUsb.mxid ? `ID: ${detectedUsb.mxid}` : `Address: ${detectedUsb.ip_or_id}`}
-                                </span>
-                              </>
-                            ) : (
-                              <div>
-                                <span className="text-xs font-bold text-[var(--text-primary)] block">
-                                  No USB Device Detected
-                                </span>
-                                <span className="text-[9px] text-[var(--text-muted)]">
-                                  Plug in camera and scan
-                                </span>
-                              </div>
-                            )}
+                              )}
+                            </div>
                           </div>
+
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={isScanning && scanScope !== 'ip'}
+                            disabled={isRecording || isScanning}
+                            onClick={handleDetectUsb}
+                            className="h-6 px-2 text-[11px] font-bold shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            {isScanning && scanScope !== 'ip' ? 'Scanning...' : 'Scan USB'}
+                          </Button>
                         </div>
 
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={isRecording || isScanning}
-                          onClick={handleDetectUsb}
-                          className="h-6 px-2 text-[11px] font-bold shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          {isScanning ? (
-                            <Loader2 className="w-3 h-3 animate-spin text-[var(--accent-pond)]" />
-                          ) : (
-                            'Scan'
-                          )}
-                        </Button>
+                        {usbDevices.length > 1 && (
+                          <div className="flex flex-wrap gap-1">
+                            {usbDevices.map((dev) => {
+                              const selected = (detectedUsb?.mxid || detectedUsb?.ip_or_id) === (dev.mxid || dev.ip_or_id);
+                              return (
+                                <button
+                                  key={dev.mxid || dev.ip_or_id}
+                                  type="button"
+                                  onClick={() => {
+                                    setDetectedUsb(dev);
+                                    if (!newName.trim()) setNewName(dev.name || 'Luxonis OAK USB Camera');
+                                  }}
+                                  className={`px-2 py-0.5 rounded text-[10px] font-mono border transition-all cursor-pointer ${selected
+                                    ? 'bg-[var(--accent-pond)] text-white border-[var(--accent-pond)]'
+                                    : 'bg-[var(--bg-card)] text-[var(--text-secondary)] border-[var(--border-color)] hover:border-[var(--accent-pond)]'}`}
+                                >
+                                  {dev.name} ({dev.mxid.slice(0, 8)}…)
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="space-y-1.5">
@@ -670,26 +850,47 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                           <button
                             type="button"
                             disabled={isRecording || isScanning}
-                            onClick={scanUsbDevices}
+                            onClick={handleScanNetwork}
                             className="text-[10px] font-medium text-[var(--accent-pond)] hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50"
                           >
-                            {isScanning ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <RefreshCw className="w-2.5 h-2.5" />}
+                            {isScanning && scanScope !== 'usb' ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <RefreshCw className="w-2.5 h-2.5" />}
                             Scan Network
                           </button>
                         </div>
-                        <input
-                          type="text"
-                          disabled={isRecording}
-                          placeholder="e.g., 192.168.1.100"
-                          value={newIp}
-                          onChange={(e) => setNewIp(e.target.value)}
-                          className="w-full px-2.5 py-1 rounded-lg bg-[var(--bg-card-subtle)] border border-[var(--border-color)] text-xs font-mono font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-hidden focus:border-[var(--accent-pond)] focus:bg-[var(--bg-card)] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-                        />
-                        {isCurrentAdded && (
-                          <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 block">
-                            ● This IP camera is already registered in Configured Cameras below.
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            disabled={isRecording}
+                            placeholder="e.g., 192.168.1.100"
+                            value={newIp}
+                            onChange={(e) => setNewIp(e.target.value)}
+                            className="flex-1 min-w-0 px-2.5 py-1 rounded-lg bg-[var(--bg-card-subtle)] border border-[var(--border-color)] text-xs font-mono font-medium text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-hidden focus:border-[var(--accent-pond)] focus:bg-[var(--bg-card)] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                          />
+                          {ipDevices.length > 0 && (
+                            <div className="flex items-center gap-1 shrink-0 overflow-x-auto max-w-[55%]">
+                              {ipDevices.map((dev) => {
+                                const selected = newIp.trim() === (dev.ip_or_id || '').trim();
+                                return (
+                                  <button
+                                    key={dev.mxid || dev.ip_or_id}
+                                    type="button"
+                                    onClick={() => {
+                                      setNewIp(dev.ip_or_id);
+                                      if (!newName.trim()) setNewName(dev.name || `OAK IP Camera (${dev.ip_or_id})`);
+                                      setScanNotice(null);
+                                    }}
+                                    className={`px-2 py-1 rounded-lg text-[11px] font-mono border transition-all cursor-pointer flex items-center gap-1 shrink-0 ${selected
+                                      ? 'bg-[var(--accent-pond)] text-white border-[var(--accent-pond)]'
+                                      : 'bg-[var(--bg-card-subtle)] text-[var(--text-secondary)] border-[var(--border-color)] hover:border-[var(--accent-pond)]'}`}
+                                  >
+                                    <Wifi className="w-3 h-3" />
+                                    {dev.ip_or_id}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     )}
 
@@ -704,31 +905,51 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                       </div>
                     )}
 
-                    {/* Compact Small Action Button (Right-aligned / Compact) */}
-                    <div className="flex justify-end pt-0.5">
+                    {/* Compact Single-Line Status + Action Row */}
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <div className="min-w-0 flex-1">
+                        {conflictBannerMsg ? (
+                          <span
+                            title={conflictBannerMsg}
+                            className="text-[10px] font-semibold text-amber-600 dark:text-amber-400 block truncate"
+                          >
+                            ● {conflictBannerMsg}
+                          </span>
+                        ) : isCurrentAdded ? (
+                          <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 block truncate">
+                            ● Already registered in Configured Cameras below.
+                          </span>
+                        ) : scanNotice && !errorMessage ? (
+                          <span
+                            title={scanNotice}
+                            className="text-[10px] text-[var(--text-muted)] block truncate"
+                          >
+                            {scanNotice}
+                          </span>
+                        ) : null}
+                      </div>
                       <Button
-                        variant={isCurrentAdded ? "secondary" : "primary"}
+                        variant={isCurrentAdded || isSameDeviceBlocked ? "secondary" : "primary"}
                         size="sm"
+                        loading={connectingId === 'new'}
                         disabled={
                           isRecording ||
                           connectingId === 'new' ||
                           isCurrentAdded ||
+                          isSameDeviceBlocked ||
                           (newType === 'usb' && !detectedUsb) ||
                           (newType === 'ip' && !newIp.trim())
                         }
                         onClick={handleAddAndConnect}
-                        className="h-7 px-3.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-60 disabled:cursor-not-allowed"
+                        className="h-7 px-3.5 text-xs font-bold shrink-0 cursor-pointer shadow-xs disabled:opacity-60 disabled:cursor-not-allowed"
                       >
-                        {connectingId === 'new' ? (
-                          <>
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                            Connecting...
-                          </>
-                        ) : isCurrentAdded ? (
-                          'Already Added'
-                        ) : (
-                          'Add & Connect'
-                        )}
+                        {connectingId === 'new'
+                          ? 'Connecting...'
+                          : isSameDeviceBlocked
+                            ? 'In Use'
+                            : isCurrentAdded
+                              ? 'Already Added'
+                              : 'Add & Connect'}
                       </Button>
                     </div>
                   </>
@@ -744,13 +965,13 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => refreshAll()}
+                  onClick={() => refreshAll(true)}
                   disabled={isRecording || isLoadingList}
-                  title="Refresh device list"
+                  title="Reload saved cameras from database"
                   className="p-1 rounded border border-[var(--border-color)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:text-[var(--accent-pond)] hover:border-[var(--accent-pond)] transition-all cursor-pointer flex items-center gap-1 text-[10px] px-1.5 font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <RefreshCw className={`w-2.5 h-2.5 ${isLoadingList ? 'animate-spin text-[var(--accent-pond)]' : ''}`} />
-                  Refresh
+                  Reload DB
                 </button>
               </div>
 
@@ -762,7 +983,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
 
               <div className="space-y-1.5">
                 {savedCameras.map((row) => {
-                  const usb = isUsbAddress(row.ip_address);
+                  const usb = isUsbAddress(row.ip_address, row.connection_type);
                   const isActive = activeCameraId === row.id && Boolean(config.connected);
                   const isConnecting = connectingId === row.id;
                   const isRowFailed = errorCameraId === row.id;
@@ -817,23 +1038,31 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                           </div>
                         </div>
 
-                        {/* Actions */}
+                        {/* Actions: Single Connect / Disconnect toggle + Delete */}
                         <div className="flex items-center gap-1 shrink-0">
-                          <Button
-                            variant={isActive ? 'secondary' : 'primary'}
-                            size="sm"
-                            disabled={isRecording || isConnecting}
-                            onClick={() => handleConnectSaved(row)}
-                            className="h-6 text-[11px] px-2.5 font-bold disabled:opacity-50 disabled:cursor-not-allowed"
-                          >
-                            {isConnecting ? (
-                              <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                            ) : isActive ? (
-                              'Reconnect'
-                            ) : (
-                              'Connect'
-                            )}
-                          </Button>
+                          {isActive ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              loading={isDisconnecting}
+                              disabled={isRecording || isConnecting || isDisconnecting}
+                              onClick={handleDisconnectActive}
+                              className="h-6 text-[11px] px-2.5 font-bold text-amber-600 dark:text-amber-400 border-amber-500/30 hover:bg-amber-500/10 disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              {isDisconnecting ? 'Disconnecting...' : 'Disconnect'}
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              loading={isConnecting}
+                              disabled={isRecording || isConnecting || isDisconnecting}
+                              onClick={() => handleConnectSaved(row)}
+                              className="h-6 text-[11px] px-2.5 font-bold disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              {isConnecting ? 'Connecting...' : 'Connect'}
+                            </Button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleDelete(row)}
@@ -887,7 +1116,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                 value={localConfig.gain ?? localConfig.iso ?? 100}
                 onChange={(e) => {
                   const val = parseInt(e.target.value, 10);
-                  setLocalConfig({ ...localConfig, gain: val, iso: val, autoExposure: false });
+                  setLocalConfig({ ...localConfig, controlMode: 'manual', gain: val, iso: val, autoExposure: false });
                 }}
                 style={getSliderStyle(localConfig.gain ?? localConfig.iso ?? 100, 100, 1600)}
                 className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
@@ -912,14 +1141,13 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                     type="button"
                     disabled={isRecording}
                     onClick={() => {
-                  
+
                       setLocalConfig({ ...localConfig, autoFocus: !localConfig.autoFocus });
                     }}
-                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                      localConfig.autoFocus
-                        ? 'bg-[var(--accent-main)] text-white shadow-xs'
-                        : 'bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] border border-[var(--border-color)]'
-                    }`}
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${localConfig.autoFocus
+                      ? 'bg-[var(--accent-main)] text-white shadow-xs'
+                      : 'bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] border border-[var(--border-color)]'
+                      }`}
                   >
                     {localConfig.autoFocus ? 'AUTO (AF)' : 'MANUAL'}
                   </button>
@@ -936,7 +1164,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                 disabled={isRecording}
                 value={localConfig.focus ?? 120}
                 onChange={(e) => {
-                  setLocalConfig({ ...localConfig, focus: parseInt(e.target.value, 10), autoFocus: false });
+                  setLocalConfig({ ...localConfig, controlMode: 'manual', focus: parseInt(e.target.value, 10), autoFocus: false });
                 }}
                 style={getSliderStyle(localConfig.focus ?? 120, 0, 255)}
                 className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
@@ -960,14 +1188,13 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                     type="button"
                     disabled={isRecording}
                     onClick={() => {
-                  
+
                       setLocalConfig({ ...localConfig, autoExposure: !localConfig.autoExposure });
                     }}
-                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                      localConfig.autoExposure
-                        ? 'bg-[var(--accent-pond)] text-white shadow-xs'
-                        : 'bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] border border-[var(--border-color)]'
-                    }`}
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${localConfig.autoExposure
+                      ? 'bg-[var(--accent-pond)] text-white shadow-xs'
+                      : 'bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] border border-[var(--border-color)]'
+                      }`}
                   >
                     {localConfig.autoExposure ? 'AUTO (AE)' : 'MANUAL'}
                   </button>
@@ -984,7 +1211,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                 disabled={isRecording}
                 value={localConfig.exposure ?? 10}
                 onChange={(e) => {
-                  setLocalConfig({ ...localConfig, exposure: parseInt(e.target.value, 10), autoExposure: false });
+                  setLocalConfig({ ...localConfig, controlMode: 'manual', exposure: parseInt(e.target.value, 10), autoExposure: false });
                 }}
                 style={getSliderStyle(localConfig.exposure ?? 10, 1, 33)}
                 className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
@@ -1011,7 +1238,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                   max={50}
                   disabled={isRecording}
                   value={localConfig.brightness ?? 0}
-                  onChange={(e) => setLocalConfig({ ...localConfig, brightness: parseInt(e.target.value, 10) })}
+                  onChange={(e) => setLocalConfig({ ...localConfig, controlMode: 'manual', brightness: parseInt(e.target.value, 10) })}
                   style={getSliderStyle(localConfig.brightness ?? 0, -50, 50)}
                   className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                 />
@@ -1030,7 +1257,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                   max={100}
                   disabled={isRecording}
                   value={localConfig.contrast ?? 50}
-                  onChange={(e) => setLocalConfig({ ...localConfig, contrast: parseInt(e.target.value, 10) })}
+                  onChange={(e) => setLocalConfig({ ...localConfig, controlMode: 'manual', contrast: parseInt(e.target.value, 10) })}
                   style={getSliderStyle(localConfig.contrast ?? 50, 0, 100)}
                   className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                 />

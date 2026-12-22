@@ -102,16 +102,16 @@ class InferenceRecorder:
         self._raw_path = os.path.join(self._pending_dir, f"raw{ext}") if record_raw else None
         self._proc_path = os.path.join(self._pending_dir, f"annotated{ext}") if record_processed else None
 
+        self._codec_name = codec_name
+        self._pix_fmt = pix_fmt
+        self._codec_options = options
         self._raw_container, self._raw_stream = (
             _open_av_writer(self._raw_path, codec_name, pix_fmt, self._width, self._height, options)
             if self._raw_path
             else (None, None)
         )
-        self._proc_container, self._proc_stream = (
-            _open_av_writer(self._proc_path, codec_name, pix_fmt, self._width, self._height, options)
-            if self._proc_path
-            else (None, None)
-        )
+        # Opened lazily on the first annotated frame so ML sidebar width is preserved cleanly.
+        self._proc_container, self._proc_stream = None, None
 
         self._queue: queue.Queue = queue.Queue(maxsize=1000)
         self._thread = threading.Thread(
@@ -157,6 +157,19 @@ class InferenceRecorder:
                     continue
                 try:
                     self._encode_frame(raw_bgr, self._raw_stream, pts_ms)
+                    if self._proc_path and self._proc_stream is None and proc_bgr is not None:
+                        ann_h, ann_w = proc_bgr.shape[:2]
+                        # libx264 / yuv420p require even width & height
+                        ann_w = max(2, (ann_w // 2) * 2)
+                        ann_h = max(2, (ann_h // 2) * 2)
+                        self._proc_container, self._proc_stream = _open_av_writer(
+                            self._proc_path,
+                            self._codec_name,
+                            self._pix_fmt,
+                            ann_w,
+                            ann_h,
+                            self._codec_options,
+                        )
                     self._encode_frame(proc_bgr, self._proc_stream, pts_ms)
                 except Exception as e:
                     logger.warning(f"[INFERENCE RECORDER] Encode error: {e}")
@@ -204,7 +217,7 @@ class InferenceRecorder:
 
     def append_card(self, card_frame: np.ndarray, duration_s: float = 2.0) -> None:
         """Append final verdict card to annotated video only (keeps raw video unannotated)."""
-        if not self._is_running or card_frame is None or self._proc_stream is None:
+        if not self._is_running or card_frame is None or not self._proc_path:
             return
         step_ms = max(33, int(round(1000.0 / min(15, self._fps))))
         n_frames = max(1, int(round((duration_s * 1000.0) / step_ms)))

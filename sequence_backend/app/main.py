@@ -100,6 +100,18 @@ def _ensure_tables():
                     "ADD COLUMN recording_format VARCHAR(20) DEFAULT 'MP4'"
                 )
 
+            if "connection_type" not in existing_camera_columns:
+                camera_migrations.append(
+                    "ALTER TABLE cameras "
+                    "ADD COLUMN connection_type VARCHAR(20)"
+                )
+
+            if "hardware_id" not in existing_camera_columns:
+                camera_migrations.append(
+                    "ALTER TABLE cameras "
+                    "ADD COLUMN hardware_id VARCHAR(64)"
+                )
+
             if camera_migrations:
                 with engine.begin() as conn:
                     for sql in camera_migrations:

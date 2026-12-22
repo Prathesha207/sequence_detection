@@ -504,8 +504,17 @@ def process(mon: Any, frame_bgr: np.ndarray, t: Optional[float] = None) -> Dict[
     return res
 
 
-def draw(frame_bgr: np.ndarray, result: Optional[Dict[str, Any]], boxes: bool = True) -> np.ndarray:
-    return _ml_draw_frame(frame_bgr, result, boxes=boxes)
+def draw(
+    frame_bgr: np.ndarray,
+    result: Optional[Dict[str, Any]],
+    boxes: bool = True,
+    sidebar: bool = True,
+) -> np.ndarray:
+    try:
+        kwargs: Dict[str, Any] = {"boxes": boxes, "sidebar": sidebar}
+        return _ml_draw_frame(frame_bgr, result, **kwargs)
+    except TypeError:
+        return _ml_draw_frame(frame_bgr, result, boxes=boxes)
 
 
 def stop_cycle(session_id: Optional[str], mon: Any, discard: bool = False) -> Dict[str, Any]:

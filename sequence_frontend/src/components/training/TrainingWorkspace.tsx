@@ -5,6 +5,7 @@ import { VideoUploadCard } from '../canvas/VideoUploadCard';
 import { CameraOfflineCard } from '../canvas/CameraOfflineCard';
 import { CameraStandbyCard } from '../canvas/CameraStandbyCard';
 import { CameraLeftToolbar } from '../canvas/CameraLeftToolbar';
+import { CanvasSourceMenu } from '../canvas/CanvasSourceMenu';
 import { TrainingVideoCard } from './TrainingVideoCard';
 import { TrainingDetailsCard } from './TrainingDetailsCard';
 import { TrainingTelemetryView, formatTrainingError } from './TrainingTelemetryView';
@@ -26,6 +27,11 @@ interface TrainingWorkspaceProps {
   onRequestSwitchMode?: (type: StreamSourceType) => void;
   onDeployToInference?: (modelName: string) => void;
   onShowToast?: (type: 'success' | 'error' | 'info' | 'warning', message: string) => void;
+  onModeChange?: (mode: 'inference' | 'training') => void;
+  onStartInference?: () => void;
+  onToggleStream?: () => void;
+  onOpenCameraSettings?: () => void;
+  onDisconnectCamera?: () => void;
 }
 
 const formatDuration = (seconds: number): string => {
@@ -58,6 +64,11 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
   onRequestSwitchMode,
   onDeployToInference,
   onShowToast,
+  onModeChange,
+  onStartInference,
+  onToggleStream,
+  onOpenCameraSettings,
+  onDisconnectCamera,
 }) => {
   const {
     job,
@@ -326,23 +337,20 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
 
       {isCameraSource && !selectedDatasetVideo && isCameraConnected && !isStreaming && (
         <CameraStandbyCard
+          mode="training"
           onStartStream={onStartStream}
           onSwitchToVideo={() => onRequestSwitchMode?.('uploaded-video')}
+          onUploadTrainingVideo={() => fileInputRef.current?.click()}
           onCanvasClick={() => { }}
         />
       )}
 
       {isCameraSource && !selectedDatasetVideo && isCameraConnected && isStreaming && (
-        <div className={`relative w-full h-full flex items-center justify-center bg-black ${isRecording ? 'ring-2 ring-inset ring-[var(--status-bad)]' : ''}`}>
+        <div className="relative w-full h-full flex items-center justify-center bg-black">
           <img
             src={`${getApiBaseUrl()}/oak/inference/stream/live?t=${streamCacheBuster}`}
             className="w-full h-full object-contain"
             alt="OAK Camera Training Feed"
-            style={{
-              filter: cameraConfig
-                ? `brightness(${Math.max(0.2, 1 + ((cameraConfig.brightness ?? 0) / 100))}) contrast(${Math.max(0.2, (cameraConfig.contrast ?? 50) / 50)})`
-                : undefined,
-            }}
             onError={() => {
               if (retryTimeoutRef.current) clearTimeout(retryTimeoutRef.current);
               retryTimeoutRef.current = setTimeout(() => {
@@ -351,7 +359,13 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
             }}
           />
 
-          <div className={`absolute top-3 left-3 z-30 flex items-center h-8 px-3 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border shadow-xs select-none ${isRecording ? 'border-[var(--status-bad-border)]' : 'border-[var(--border-color)]'}`}>
+          <div
+            className={`absolute z-30 flex items-center h-8 px-3 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border shadow-xs select-none ${
+              isRecording
+                ? 'top-5 sm:top-6 left-1/2 -translate-x-1/2 border-[var(--status-bad-border)]'
+                : 'top-5 sm:top-6 left-5 sm:left-6 border-[var(--border-color)]'
+            }`}
+          >
             {isRecording ? (
               <div className="flex items-center gap-2 text-[var(--status-bad-text)] font-bold text-xs tracking-wide">
                 <span className="w-2 h-2 rounded-full bg-[var(--status-bad)] animate-pulse shrink-0" />
@@ -367,18 +381,42 @@ export const TrainingWorkspace: React.FC<TrainingWorkspaceProps> = ({
               </div>
             )}
           </div>
-
-          <CameraLeftToolbar
-            isStreaming={isStreaming}
-            isRecording={isRecording}
-            isSavingRecording={isSavingRecording}
-            recordingDuration={recordingDuration}
-            onStartStream={onStartStream}
-            onStopStream={onStopStream}
-            onToggleRecording={onToggleRecording}
-            recordTooltip="Record Training Video"
-          />
         </div>
+      )}
+
+      {/* Top-Right Status Pill + 3-Dot Source Menu */}
+      {!selectedDatasetVideo && (
+        <CanvasSourceMenu
+          isCameraSource={isCameraSource}
+          isCameraConnected={isCameraConnected}
+          isStreaming={isStreaming}
+          resolution={cameraConfig?.resolution || '1920x1080'}
+          hasActiveVideo={Boolean(selectedDatasetVideo)}
+          onSwitchToOfflineVideo={() => onRequestSwitchMode?.('uploaded-video')}
+          onSwitchToLiveCamera={() => onRequestSwitchMode?.('oak-camera')}
+          onConnectCamera={onOpenCameraSettings}
+          onDisconnectCamera={onDisconnectCamera}
+          onOpenCameraSettings={onOpenCameraSettings}
+        />
+      )}
+
+      {/* Left-Side Vertical Toolbar (Training mode) */}
+      {!selectedDatasetVideo && (
+        <CameraLeftToolbar
+          variant={isCameraSource && isCameraConnected ? 'camera' : 'video'}
+          appMode="training"
+          onModeChange={onModeChange}
+          isStreaming={isStreaming}
+          isRecording={isRecording}
+          isSavingRecording={isSavingRecording}
+          recordingDuration={recordingDuration}
+          onToggleStream={onToggleStream}
+          onStartStream={onStartStream}
+          onStopStream={onStopStream}
+          onToggleRecording={onToggleRecording}
+          onStartInference={onStartInference}
+          recordTooltip="Record Training Video"
+        />
       )}
     </div>
   );
