@@ -7,11 +7,14 @@ $BackendDir = if ($MyInvocation.MyCommand.Path) {
 } else {
     Get-Location
 }
+$ProjectRoot = Split-Path -Parent $BackendDir
+$AppName = try { ((Get-Content (Join-Path $ProjectRoot 'app.config.json') -Raw | ConvertFrom-Json).appName) } catch { 'Sequence Detection' }
+if (-not $AppName) { $AppName = 'Sequence Detection' }
 $TargetPort = if ($env:BACKEND_PORT) { [int]$env:BACKEND_PORT } elseif ($env:PORT) { [int]$env:PORT } else { 8000 }
 $FrontendPort = 5173
 
 Write-Host "=======================================================" -ForegroundColor Yellow
-Write-Host "      Stopping Sequence Detection Servers...           " -ForegroundColor Yellow
+Write-Host "      Stopping $AppName Servers..." -ForegroundColor Yellow
 Write-Host "=======================================================" -ForegroundColor Yellow
 
 $stopped = 0
@@ -56,7 +59,7 @@ try {
 try {
     $CmdProcs = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue
     foreach ($cp in $CmdProcs) {
-        if ($cp.ProcessId -ne $PID -and (($cp.CommandLine -like "*Sequence Detection - Backend API*") -or ($cp.CommandLine -like "*Sequence Detection - Frontend UI*"))) {
+        if ($cp.ProcessId -ne $PID -and (($cp.CommandLine -like "*$AppName - Backend API*") -or ($cp.CommandLine -like "*$AppName - Frontend UI*") -or ($cp.CommandLine -like "*Sequence Detection - Backend API*") -or ($cp.CommandLine -like "*Sequence Detection - Frontend UI*"))) {
             Write-Host "Closing console window (PID $($cp.ProcessId))..." -ForegroundColor Cyan
             Stop-Process -Id $cp.ProcessId -Force -ErrorAction SilentlyContinue
             $stopped++
@@ -68,6 +71,6 @@ Write-Host ""
 if ($stopped -gt 0) {
     Write-Host "[SUCCESS] Stopped $stopped server process(es)." -ForegroundColor Green
 } else {
-    Write-Host "[INFO] No running Sequence Detection servers found." -ForegroundColor Green
+    Write-Host "[INFO] No running $AppName servers found." -ForegroundColor Green
 }
 Write-Host "=======================================================" -ForegroundColor Yellow

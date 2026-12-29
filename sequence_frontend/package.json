@@ -16,6 +16,8 @@
     "electron-dev": "concurrently \"npm run dev\" \"wait-on http://localhost:5173 && electron --no-sandbox .\"",
     "electron-build": "npm run build && node electron/run-builder.cjs",
     "package:win:x64": "npm run build && node electron/run-builder.cjs --win nsis --x64 --publish never",
+    "package:win:dir:x64": "npm run build && node electron/run-builder.cjs --win dir --x64 --publish never",
+    "package:win:zip:x64": "npm run build && node electron/run-builder.cjs --win zip --x64 --publish never",
     "package:linux:x64": "npm run build && node electron/run-builder.cjs --linux AppImage deb --x64 --publish never",
     "package:linux:arm64": "npm run build && node electron/run-builder.cjs --linux AppImage deb --arm64 --publish never"
   },
@@ -100,6 +102,10 @@
       {
         "from": "../sequence_backend/dist/backend",
         "to": "backend"
+      },
+      {
+        "from": "../app.config.json",
+        "to": "app.config.json"
       }
     ],
     "linux": {

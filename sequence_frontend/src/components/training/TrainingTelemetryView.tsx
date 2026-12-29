@@ -112,13 +112,13 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
           </span>
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10.5px] font-bold uppercase tracking-wider border shrink-0 ${isRunning
-                ? 'bg-[var(--btn-secondary-bg)] text-[var(--btn-secondary-text)] border-[var(--btn-secondary-border)]'
+                ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
                 : isFailed
                   ? 'bg-[var(--status-bad-bg)] text-[var(--status-bad-text)] border-[var(--status-bad-border)]'
                   : 'bg-[var(--status-normal-bg)] text-[var(--status-normal-text)] border-[var(--status-normal-border)]'
               }`}
           >
-            {isRunning && <span className="w-2 h-2 rounded-full bg-[var(--accent-main)] animate-pulse" />}
+            {isRunning && <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />}
             <span>{isRunning ? 'Training in Progress' : job.status}</span>
           </span>
         </div>
@@ -160,10 +160,10 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
 
       {/* Centered Body */}
       <div className="flex-1 min-h-0 p-5 sm:p-8 overflow-y-auto custom-scrollbar flex flex-col items-center justify-center">
-        <div className="w-full max-w-md flex flex-col items-center text-center gap-5">
+        <div className="w-full max-w-xl flex flex-col items-center text-center gap-5">
           {/* Top Icon & Headline */}
           <div className="flex flex-col items-center gap-1.5">
-            <div className="w-11 h-11 rounded-2xl bg-[var(--accent-pond-subtle)] border border-[var(--border-color)] flex items-center justify-center text-[var(--accent-main)] shadow-xs mb-1">
+            <div className="w-11 h-11 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-center text-amber-500 shadow-xs mb-1">
               <Cpu className={`w-5 h-5 ${isRunning ? 'animate-pulse' : ''}`} />
             </div>
             <h2 className="text-lg sm:text-xl font-extrabold text-[var(--text-primary)] tracking-tight">
@@ -327,50 +327,53 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
             </div>
           </div>
 
-          {/* Active Stage Pill Card */}
-          <div className="w-full rounded-2xl bg-[var(--bg-card-subtle)] border border-[var(--border-color)] px-4 py-3.5 flex items-center gap-3.5 text-left shadow-xs">
+          {/* Active Stage Pill Card — full text visible without truncation */}
+          <div className="w-full rounded-2xl bg-[var(--bg-card-subtle)] border border-[var(--border-color)] px-4 py-3.5 flex items-start gap-3.5 text-left shadow-xs">
             <div
-              className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 border ${isFailed
+              className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 border mt-0.5 ${isFailed
                   ? 'bg-[var(--status-bad-bg)] border-[var(--status-bad-border)] text-[var(--status-bad-text)]'
-                  : 'bg-[var(--accent-pond-subtle)] border-[var(--border-color)] text-[var(--accent-main)]'
+                  : 'bg-[var(--accent-pond-subtle)] border-[var(--accent-main)]/30 text-[var(--accent-main)]'
                 }`}
             >
               <Activity className={`w-5 h-5 ${isRunning ? 'animate-pulse' : ''}`} />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs sm:text-sm font-extrabold text-[var(--text-primary)] truncate">
-                  Stage {displayStageNum} / {totalStages} · {stageTitle}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs sm:text-sm font-extrabold text-[var(--text-primary)] leading-snug break-words">
+                  <span className="text-[var(--accent-main)] mr-1.5">
+                    Stage {displayStageNum}/{totalStages}
+                  </span>
+                  <span>· {stageTitle}</span>
                 </p>
                 {job.train_loss > 0 && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-card)] border border-[var(--border-color)] text-[10px] font-mono font-bold text-[var(--text-primary)] shrink-0">
-                    <TrendingDown className="w-3 h-3 text-[var(--accent-main)]" />
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-card)] border border-[var(--border-color)] text-[10px] font-mono font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+                    <TrendingDown className="w-3 h-3" />
                     {job.train_loss.toFixed(3)}
                   </span>
                 )}
               </div>
-              <p className="text-[11px] sm:text-xs text-[var(--text-secondary)] font-medium mt-0.5 truncate" title={stageDetail}>
+              <p className="text-[11px] sm:text-xs text-[var(--text-secondary)] font-medium mt-1 leading-relaxed break-words">
                 {stageDetail}
               </p>
             </div>
           </div>
 
           {/* Elapsed | ETA | Stage ETA | ML Estimate Footer */}
-          <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs pt-1">
-            <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-              <Clock className="w-3.5 h-3.5 text-[var(--accent-main)]" />
+          <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs pt-1">
+            <div className="flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               <span className="font-medium text-[var(--text-muted)]">Elapsed</span>
-              <span className="font-extrabold font-mono text-[var(--text-primary)] tabular-nums">
+              <span className="font-extrabold font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
                 {formatDurationClock(job.elapsed_seconds)}
               </span>
             </div>
 
             <span className="h-3.5 w-px bg-[var(--border-color)]" />
 
-            <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-              <Hourglass className="w-3.5 h-3.5 text-[var(--accent-main)]" />
+            <div className="flex items-center gap-1.5">
+              <Hourglass className="w-3.5 h-3.5 text-amber-500" />
               <span className="font-medium text-[var(--text-muted)]">ETA</span>
-              <span className="font-extrabold font-mono text-[var(--text-primary)] tabular-nums">
+              <span className="font-extrabold font-mono text-amber-600 dark:text-amber-400 tabular-nums">
                 {formatEtaDisplay(job.eta_seconds)}
               </span>
             </div>
@@ -378,9 +381,9 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
             {job.stage_eta_seconds != null && job.stage_eta_seconds > 0 && (
               <>
                 <span className="h-3.5 w-px bg-[var(--border-color)]" />
-                <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                <div className="flex items-center gap-1.5">
                   <span className="font-medium text-[var(--text-muted)]">Stage ETA</span>
-                  <span className="font-extrabold font-mono text-[var(--text-primary)] tabular-nums">
+                  <span className="font-extrabold font-mono text-sky-600 dark:text-sky-400 tabular-nums">
                     ~{formatMlSeconds(job.stage_eta_seconds)}
                   </span>
                 </div>
@@ -390,9 +393,9 @@ export const TrainingTelemetryView: React.FC<TrainingTelemetryViewProps> = ({
             {job.estimated_total_seconds != null && job.estimated_total_seconds > 0 && (
               <>
                 <span className="h-3.5 w-px bg-[var(--border-color)]" />
-                <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                <div className="flex items-center gap-1.5">
                   <span className="font-medium text-[var(--text-muted)]">ML Est.</span>
-                  <span className="font-extrabold font-mono text-[var(--text-primary)] tabular-nums">
+                  <span className="font-extrabold font-mono text-[var(--accent-main)] tabular-nums">
                     ~{formatMlSeconds(job.estimated_total_seconds)}
                   </span>
                 </div>

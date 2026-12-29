@@ -4,7 +4,7 @@ import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
 import { useTrainingStore } from '../store/trainingStore';
 import { loadModelSteps } from '../utils/modelService';
-import { mapDetections, resetBBoxCache } from '../utils/mlDataMapper';
+import { mapDetections } from '../utils/mlDataMapper';
 import { DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT } from '../utils/constants';
 import type { CanvasVerdictData } from '../store/inferenceStore';
 
@@ -243,7 +243,6 @@ export function useInferenceLoop({
               const curStats = useInferenceStore.getState().stats;
               if (!curStats.sequence_name || curStats.sequence_name === seqName) {
                 setDetections([]);
-                resetBBoxCache();
                 setFramesProcessed(0);
                 useInferenceStore.getState().setStats({
                   sequence: [],
@@ -465,7 +464,6 @@ export function useInferenceLoop({
         setUptimeSeconds(0);
         setDetections([]);
         useInferenceStore.getState().resetStats();
-        resetBBoxCache();
         try { await cameraService.stopLiveInference(); } catch (e) { }
         try { await cameraService.stopStream(); } catch (e) { }
         setCameraIsStreaming?.(false);
@@ -491,7 +489,6 @@ export function useInferenceLoop({
         setUptimeSeconds(0);
         setDetections([]);
         useInferenceStore.getState().resetStats();
-        resetBBoxCache();
         await startVideoInference();
       }
     }
@@ -507,7 +504,6 @@ export function useInferenceLoop({
     setUptimeSeconds(0);
     setDetections([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
 
     const sids = Array.from(new Set([videoSessionId, cameraRecordSessionId].filter(Boolean))) as string[];
 
@@ -588,7 +584,6 @@ export function useInferenceLoop({
     setUptimeSeconds(0);
     setDetections([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
 
     clearSessionIds?.();
 
@@ -608,7 +603,6 @@ export function useInferenceLoop({
       setUptimeSeconds(0);
       setDetections([]);
       useInferenceStore.getState().resetStats();
-      resetBBoxCache();
       void startVideoInference();
       return;
     }
@@ -622,7 +616,6 @@ export function useInferenceLoop({
         setUptimeSeconds(0);
         setDetections([]);
         useInferenceStore.getState().resetStats();
-        resetBBoxCache();
         try { await cameraService.stopLiveInference(); } catch (e) { }
         try { await cameraService.stopStream(); } catch (e) { }
         setCameraIsStreaming?.(false);
@@ -636,7 +629,6 @@ export function useInferenceLoop({
     setFps(0);
     setDetections([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     setIsStarting(true);
     if (isCameraMode) {
       const activeM = useInferenceStore.getState().activeModel;

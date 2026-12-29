@@ -33,7 +33,11 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: sequence_frontend/package-lock.json
-      - name: Build portable NSIS installer
+      - name: Install Inno Setup 6 for multi-GB CUDA installer
+        if: inputs.acceleration == 'cuda'
+        shell: pwsh
+        run: choco install innosetup -y
+      - name: Build Windows desktop installer
         shell: pwsh
         run: |
           $acceleration = '${{ inputs.acceleration || 'cpu' }}'
@@ -43,4 +47,7 @@ jobs:
           name: sequence-detection-windows-x64-${{ inputs.acceleration || 'cpu' }}
           if-no-files-found: error
           retention-days: 14
-          path: sequence_frontend/dist_app/*.exe
+          path: |
+            sequence_frontend/dist_app/*.exe
+            sequence_frontend/dist_app/*.bin
+            sequence_frontend/dist_app/*.zip

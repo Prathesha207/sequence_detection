@@ -145,15 +145,6 @@ def clean_old_logs(base_log_dir: str, retention_days: int = 7) -> None:
         pass
 
 
-def get_current_log_path() -> Optional[str]:
-    for h in _shared_handlers:
-        if isinstance(h, HourlyFileHandler) and h._active_handler:
-            return h._active_handler.baseFilename
-        elif hasattr(h, "baseFilename"):
-            return getattr(h, "baseFilename")
-    return None
-
-
 def setup_logger(name: str = "sequence-detection") -> logging.Logger:
     global _shared_handlers, _error_handlers, _console_handler, _realtime_handler, _retention_cleaned
 

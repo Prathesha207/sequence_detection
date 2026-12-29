@@ -336,10 +336,6 @@ def get_camera_config(db: Session):
     return db.query(Camera).order_by(Camera.id.desc()).first()
 
 
-def get_inference_config(db: Session):
-    return {"mode": "production"}
-
-
 def update_inference_mode(db: Session, mode: str):
     return {"message": "Inference mode updated", "mode": mode}
 

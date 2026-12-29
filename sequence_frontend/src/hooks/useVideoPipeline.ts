@@ -3,7 +3,6 @@ import type { StreamSourceType, LogEntry } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
 import { loadModelSteps } from '../utils/modelService';
-import { resetBBoxCache } from '../utils/mlDataMapper';
 import { clearVideoSessionState, loadSessionState, saveSessionState } from '../utils/sessionPersistence';
 
 export function useVideoPipeline({
@@ -63,7 +62,6 @@ export function useVideoPipeline({
     setFramesProcessed(0);
     setFps(0);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     if (prevRecId) {
       fetch(`${getApiBaseUrl()}/video/reset/${prevRecId}`, { method: 'POST' }).catch(() => {});
     }
@@ -110,7 +108,6 @@ export function useVideoPipeline({
       setFramesProcessed(0);
       setFps(0);
       useInferenceStore.getState().resetStats();
-      resetBBoxCache();
 
       // Only load procedural steps after video is uploaded
       const modelForRecorded = useInferenceStore.getState().activeModel;
@@ -160,7 +157,6 @@ export function useVideoPipeline({
     setFramesProcessed(0);
     setFps(0);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
 
     // Only load procedural steps after video is uploaded
     const activeM = useInferenceStore.getState().activeModel;
@@ -196,14 +192,12 @@ export function useVideoPipeline({
     setFramesProcessed(0);
     setFps(0);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     clearVideoSessionState();
   };
 
   const startVideoInference = async (customSessionId?: string) => { 
     setDetections([]); 
-    useInferenceStore.getState().resetStats(); 
-    resetBBoxCache();
+    useInferenceStore.getState().resetStats();
     let sid = customSessionId || videoSessionId;
     if (customSessionId && customSessionId !== videoSessionId) {
       setVideoSessionId(customSessionId);
@@ -224,7 +218,6 @@ export function useVideoPipeline({
     setFps(0);
     setDetections([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     setIsStarting(true);
     try {
       if (pendingBackendResetRef?.current) {

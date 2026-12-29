@@ -12,13 +12,40 @@ const axios = require("axios")
 const { spawn, execSync } = require("child_process")
 const fs = require("fs")
 const netSocket = require("net")
+const { loadAppConfig } = require("./appConfig.cjs")
+
+const APP_CONFIG = loadAppConfig(app.isPackaged ? process.resourcesPath : undefined)
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+}
+
+// Keep Electron userData pinned to the existing profile directory so renames never lose UI state
+const PINNED_USER_DATA_DIR = path.join(app.getPath("appData"), "sequence-detection")
+try {
+  const defaultUserData = app.getPath("userData")
+  if (
+    defaultUserData !== PINNED_USER_DATA_DIR &&
+    !fs.existsSync(PINNED_USER_DATA_DIR) &&
+    fs.existsSync(defaultUserData)
+  ) {
+    fs.cpSync(defaultUserData, PINNED_USER_DATA_DIR, { recursive: true })
+  }
+} catch (err) {
+  console.warn("Could not migrate existing Electron userData:", err.message)
+}
+app.setPath("userData", PINNED_USER_DATA_DIR)
 
 /* =========================================================
    1. SINGLE INSTANCE LOCK (MUST BE BEFORE ANY PROCESS OPERATIONS)
 ========================================================= */
 const gotTheLock = app.requestSingleInstanceLock()
 if (!gotTheLock) {
-  console.log("Another instance of Sequence Detection is already running. Focusing existing window and quitting duplicate instance.")
+  console.log(`Another instance of ${APP_CONFIG.appName} is already running. Focusing existing window and quitting duplicate instance.`)
   app.quit()
   process.exit(0)
 }
@@ -204,7 +231,7 @@ function createSplashWindow() {
         height:100vh;
       ">
         <h1 style="margin-bottom:10px;">
-          Sequence Detection
+          ${escapeHtml(APP_CONFIG.appName)}
         </h1>
 
         <p id="status-msg" style="opacity:0.7; transition: opacity 0.3s;">
@@ -257,6 +284,7 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
+    title: APP_CONFIG.appName,
     show: false,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {

@@ -9,13 +9,52 @@ from pydantic import field_validator
 _ROOT = Path(__file__).parent.parent
 _ENV_PATH = _ROOT / ".env"
 _DEFAULT_DB_PATH = (_ROOT / "sequence_detection.db").resolve()
+_LEGACY_APP_NAME = "Sequence Detection Command Center"
+
+
+def load_app_config() -> dict:
+    """Load root app.config.json from PyInstaller bundle or repository root."""
+    defaults = {
+        "appName": "Sequence Detection",
+        "version": "1.0.0",
+        "badge": "PRO",
+        "description": "Sequence Detection Desktop Application",
+        "publisher": "Sequence-Detection",
+    }
+    candidates = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(Path(sys._MEIPASS) / "app.config.json")
+    candidates.extend([
+        _ROOT.parent / "app.config.json",
+        _ROOT / "app.config.json",
+    ])
+    for cfg_path in candidates:
+        try:
+            if cfg_path.is_file():
+                raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    return {**defaults, **{k: v for k, v in raw.items() if v is not None}}
+        except Exception:
+            continue
+    return defaults
+
+
+APP_CONFIG = load_app_config()
+APP_VERSION = str(APP_CONFIG.get("version") or "1.0.0")
 
 
 class Settings(BaseSettings):
     DATABASE_URL: str = f"sqlite:///{_DEFAULT_DB_PATH.as_posix()}"
-    APP_NAME: str = "Sequence Detection Command Center"
+    APP_NAME: str = str(APP_CONFIG.get("appName") or "Sequence Detection")
     DEBUG: bool = True
     HF_TOKEN: str = ""
+
+    @field_validator("APP_NAME", mode="before")
+    @classmethod
+    def resolve_app_name(cls, v):
+        if not v or (isinstance(v, str) and v.strip() == _LEGACY_APP_NAME):
+            return str(APP_CONFIG.get("appName") or "Sequence Detection")
+        return v
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
@@ -50,16 +89,9 @@ if settings.HF_TOKEN and settings.HF_TOKEN.strip():
 os.environ.setdefault("HF_HUB_OFFLINE", "0")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-def _get_user_data_dir() -> Path:
-    if sys.platform == "win32":
-        root = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
-        base = Path(root or Path.home())
-        return base / "Sequence-Detection"
-    xdg = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local" / "state"))
-    return xdg / "sequence-detection"
+from app.core.app_paths import get_user_data_dir
 
-
-def _is_writable_dir(path: Path) -> bool:
+def is_writable_dir(path: Path) -> bool:
     try:
         path.mkdir(parents=True, exist_ok=True)
         probe = path / ".write_test"
@@ -110,19 +142,19 @@ def _prepare_runtime_ml_config() -> Path:
     for cand in (
         [_resolve_rel(raw_sam2_folder)] if raw_sam2_folder else []
     ) + [train_model_dir]:
-        if cand.is_dir() and ((cand / "sam2.1_hiera_large.pt").is_file() or _is_writable_dir(cand)):
+        if cand.is_dir() and ((cand / "sam2.1_hiera_large.pt").is_file() or is_writable_dir(cand)):
             resolved_folder = cand.resolve()
             break
 
     if resolved_folder is None:
-        resolved_folder = _get_user_data_dir() / "sam2_models"
+        resolved_folder = get_user_data_dir() / "sam2_models"
         resolved_folder.mkdir(parents=True, exist_ok=True)
 
     det["sam2_folder"] = str(resolved_folder)
     cfg["detection"] = det
 
     runtime_payload = json.dumps(cfg, indent=2)
-    for runtime_dir in (_get_user_data_dir(), Path(tempfile.gettempdir()) / "sequence-detection"):
+    for runtime_dir in (get_user_data_dir(), Path(tempfile.gettempdir()) / "sequence-detection"):
         runtime_cfg = runtime_dir / "runtime_ml_config.json"
         try:
             runtime_dir.mkdir(parents=True, exist_ok=True)

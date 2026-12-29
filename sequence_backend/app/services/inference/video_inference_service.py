@@ -381,12 +381,8 @@ class VideoInferenceService:
             last_annotated = None
             frame_idx = 0
             try:
-                try:
-                    from app.core.app_paths import get_ml_output_dir
-                    base_output_dir = str(get_ml_output_dir())
-                except Exception:
-                    base_output_dir = os.path.join(tempfile.gettempdir(), "sequence_detection_output")
-                session_dir = os.path.join(base_output_dir, session_id)
+                from app.core.app_paths import get_video_output_base_dir
+                session_dir = os.path.join(get_video_output_base_dir(), session_id)
                 os.makedirs(session_dir, exist_ok=True)
                 session["session_dir"] = session_dir
 

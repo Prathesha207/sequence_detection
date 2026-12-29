@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+cd "$SCRIPT_DIR"
+APP_NAME="$(python3 -c "import json; print(json.load(open('$SCRIPT_DIR/app.config.json'))['appName'])" 2>/dev/null || echo 'Sequence Detection')"
+APP_SLUG="$(python3 -c "import json, re; c=json.load(open('$SCRIPT_DIR/app.config.json')); print(re.sub(r'[^a-z0-9]+','-',c['appName'].lower()).strip('-'))" 2>/dev/null || echo 'sequence-detection')"
+
 echo "======================================================="
-echo "   Sequence Detection - CLEAN Build (Linux Desktop App)"
+echo "   $APP_NAME - CLEAN Build (Linux Desktop App)"
 echo "======================================================="
 echo ""
 echo "This will clear ALL build caches and create a fresh build."
 echo ""
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-cd "$SCRIPT_DIR"
-
 echo "[1/5] Stopping stale processes..."
+pkill -f "$APP_SLUG" 2>/dev/null || true
 pkill -f "sequence-detection" 2>/dev/null || true
 pkill -f "dist/backend/backend" 2>/dev/null || true
 sleep 1

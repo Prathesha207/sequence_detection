@@ -81,16 +81,7 @@ else
 fi
 
 # 2. Install backend + unified ML requirements + SAM2 (only when missing)
-DEPS_OK="$(python -c "
-import importlib.util as u
-pkgs = [
-    'fastapi', 'uvicorn', 'sqlalchemy', 'depthai', 'imageio_ffmpeg', 'PyInstaller',
-    'ultralytics', 'cv2', 'mediapipe', 'yaml', 'timm', 'transformers', 'tokenizers',
-    'accelerate', 'qwen_vl_utils', 'av', 'safetensors', 'huggingface_hub',
-    'scipy', 'sklearn', 'openpyxl', 'PIL'
-]
-print('OK' if all(u.find_spec(p) is not None for p in pkgs) else 'MISSING')
-" 2>/dev/null || echo 'MISSING')"
+DEPS_OK="$(python "$BACKEND_DIR/build_pyinstaller.py" --check-deps 2>/dev/null || echo 'MISSING')"
 if [[ "$DEPS_OK" != "OK" ]]; then
   if [[ "$USE_CUDA_BUILD" -eq 1 && "$MACHINE_ARCH" != "aarch64" && "$MACHINE_ARCH" != "arm64" ]]; then
     python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
@@ -127,70 +118,11 @@ else
   echo "Bundled sop_sequence ($INSTALLED_SOP_VER) already installed."
 fi
 
-cd "$BACKEND_DIR"
-rm -rf "$BACKEND_DIR/build" "$BACKEND_DIR/dist" "$BACKEND_DIR/backend.spec"
-
-DATA_ARGS=()
-for DATA_DIR in "app/ml/config" "app/ml/weights" "app/ml/model"; do
-  if [[ -d "$BACKEND_DIR/$DATA_DIR" ]]; then
-    DATA_ARGS+=(--add-data "$BACKEND_DIR/$DATA_DIR:$DATA_DIR")
-  fi
-done
-
-export YOLO_AUTOINSTALL=false
-pyinstaller --noconfirm --clean --onedir --name backend "$BACKEND_DIR/run.py" \
-  --distpath "$BACKEND_DIR/dist" \
-  --workpath "$BACKEND_DIR/build" \
-  --specpath "$BACKEND_DIR" \
-  "${DATA_ARGS[@]}" \
-  --copy-metadata torchvision \
-  --copy-metadata ultralytics \
-  --copy-metadata timm \
-  --copy-metadata transformers \
-  --copy-metadata tokenizers \
-  --copy-metadata accelerate \
-  --copy-metadata safetensors \
-  --copy-metadata huggingface_hub \
-  --copy-metadata scikit-learn \
-  --copy-metadata sop-sequence \
-  --collect-all app \
-  --collect-all fastapi \
-  --collect-all starlette \
-  --collect-all uvicorn \
-  --collect-all sqlalchemy \
-  --collect-all cv2 \
-  --collect-all torch \
-  --collect-all torchvision \
-  --collect-all ultralytics \
-  --collect-all depthai \
-  --collect-all av \
-  --collect-all mediapipe \
-  --collect-all scipy \
-  --collect-all sklearn \
-  --collect-all imageio_ffmpeg \
-  --collect-all timm \
-  --collect-all transformers \
-  --collect-all tokenizers \
-  --collect-all accelerate \
-  --collect-all qwen_vl_utils \
-  --collect-all safetensors \
-  --collect-all huggingface_hub \
-  --collect-all sam2 \
-  --collect-all hydra \
-  --collect-all omegaconf \
-  --collect-all iopath \
-  --collect-all supervision \
-  --collect-all pycocotools \
-  --collect-all openpyxl \
-  --collect-all sop_sequence
-
-# Strip non-runtime development files directly in dist/backend
-chmod +x "$BACKEND_DIR/dist/backend/backend"
-find "$BACKEND_DIR/dist/backend" -name "*.a" -delete 2>/dev/null || true
-rm -rf "$BACKEND_DIR/dist/backend/_internal/torch/include" 2>/dev/null || true
-rm -rf "$BACKEND_DIR/dist/backend/_internal/triton" 2>/dev/null || true
+python "$BACKEND_DIR/build_pyinstaller.py" --build
 
 cd "$FRONTEND_DIR"
+rm -rf "$FRONTEND_DIR/dist_app/linux-unpacked" "$FRONTEND_DIR/dist_app/linux-arm64-unpacked" 2>/dev/null || true
+rm -f "$FRONTEND_DIR/dist_app"/*.AppImage "$FRONTEND_DIR/dist_app"/*.deb "$FRONTEND_DIR/dist_app"/*.blockmap "$FRONTEND_DIR/dist_app"/latest-linux*.yml 2>/dev/null || true
 npm ci --include=optional 2>/dev/null || npm install --include=optional
 npm run "package:linux:$ELECTRON_ARCH"
 

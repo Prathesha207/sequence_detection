@@ -1,8 +1,21 @@
-#define MyAppName "Sequence Detection"
-#define MyAppVersion "0.1.0"
-#define MyAppPublisher "Sequence-Detection"
-#define MyAppURL "https://github.com/sequence-detection/sequence-detection"
-#define MyAppExeName "Sequence-Detection.exe"
+#ifndef MyAppName
+  #define MyAppName "Sequence Detection"
+#endif
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
+#ifndef MyAppPublisher
+  #define MyAppPublisher "Sequence-Detection"
+#endif
+#ifndef MyAppURL
+  #define MyAppURL "https://github.com/sequence-detection/sequence-detection"
+#endif
+#ifndef MyAppExeName
+  #define MyAppExeName "sequence-detection.exe"
+#endif
+#ifndef MyOutputBase
+  #define MyOutputBase "Sequence-Detection-windows-x64-cuda-setup"
+#endif
 
 [Setup]
 AppId={{D3A58E89-B41F-4DC7-817B-67E95C5C29C1}
@@ -14,7 +27,7 @@ AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\Sequence-Detection
 DisableProgramGroupPage=yes
-OutputBaseFilename=Sequence-Detection-windows-x64-cuda-setup
+OutputBaseFilename={#MyOutputBase}
 OutputDir=dist_app
 Compression=lzma2/fast
 SolidCompression=yes

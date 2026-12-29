@@ -142,9 +142,11 @@ cd "$FRONTEND_DIR"
 VITE_API_BASE_URL="http://localhost:$PORT" npm run dev -- --host 0.0.0.0 &
 FRONTEND_PID=$!
 
+APP_NAME="$(python3 -c "import json; print(json.load(open('$BACKEND_DIR/../app.config.json'))['appName'])" 2>/dev/null || echo 'Sequence Detection')"
+
 echo ""
 echo "=================================================="
-echo " Sequence Detection Dev Servers Started"
+echo " $APP_NAME Dev Servers Started"
 echo " Backend:  http://localhost:$PORT"
 echo " Frontend: http://localhost:5173"
 echo " Docs:     http://localhost:$PORT/docs"

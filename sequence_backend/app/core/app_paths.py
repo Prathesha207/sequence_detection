@@ -3,7 +3,7 @@ import os
 import sys
 
 
-def _user_data_dir() -> Path:
+def get_user_data_dir() -> Path:
     """Return a writable per-user data directory on every supported OS."""
     if sys.platform == "win32":
         root = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
@@ -62,7 +62,7 @@ def get_desktop_dir() -> Path:
         return fallback
 
 
-APP_DIR = _user_data_dir()
+APP_DIR = get_user_data_dir()
 APP_DIR.mkdir(parents=True, exist_ok=True)
 
 DATABASE_PATH = APP_DIR / "sequence_detection.db"
@@ -138,18 +138,18 @@ def get_saved_output_root() -> Optional[Path]:
         return None
 
 
-def get_inference_base_dir() -> Path:
+def get_inference_base_dir(create: bool = True) -> Path:
     """Return '<saved_output_root>/sequence_inference' (or APP_DIR/sequence_inference fallback)."""
     saved_root = get_saved_output_root()
     base = (saved_root / "sequence_inference") if saved_root else (APP_DIR / "sequence_inference")
-    base.mkdir(parents=True, exist_ok=True)
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
     return base
 
 
 def get_camera_inference_base_dir(create: bool = False) -> Path:
     """Return '<saved_output_root>/sequence_inference/camera'."""
-    saved_root = get_saved_output_root()
-    base = ((saved_root / "sequence_inference") if saved_root else (APP_DIR / "sequence_inference")) / "camera"
+    base = get_inference_base_dir(create=False) / "camera"
     if create:
         base.mkdir(parents=True, exist_ok=True)
     return base
@@ -157,8 +157,7 @@ def get_camera_inference_base_dir(create: bool = False) -> Path:
 
 def get_offline_inference_base_dir(create: bool = True) -> Path:
     """Return '<saved_output_root>/sequence_inference/offline'."""
-    saved_root = get_saved_output_root()
-    base = ((saved_root / "sequence_inference") if saved_root else (APP_DIR / "sequence_inference")) / "offline"
+    base = get_inference_base_dir(create=False) / "offline"
     if create:
         base.mkdir(parents=True, exist_ok=True)
     return base
@@ -182,24 +181,11 @@ def get_ml_output_dir(create: bool = True) -> Path:
     return out
 
 
-def get_ml_session_config_dir() -> Path:
-    """Return a guaranteed WRITABLE directory for temporary camera and video YAML configs."""
-    cfg_dir = APP_DIR / "sessions"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    return cfg_dir
-
-
-def get_logs_dir() -> Path:
-    """Return logs directory: project root 'logs' during development, APP_DIR 'logs' in production/frozen."""
-    if getattr(sys, "frozen", False):
-        log_dir = APP_DIR / "logs"
-    else:
-        dev_dir = Path(__file__).resolve().parent.parent.parent / "logs"
-        try:
-            dev_dir.mkdir(parents=True, exist_ok=True)
-            return dev_dir
-        except Exception:
-            log_dir = APP_DIR / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir
+def get_video_output_base_dir() -> str:
+    """Return writable base output directory for offline video inference sessions."""
+    import tempfile
+    try:
+        return str(get_ml_output_dir())
+    except Exception:
+        return os.path.join(tempfile.gettempdir(), "sequence_detection_output")
 

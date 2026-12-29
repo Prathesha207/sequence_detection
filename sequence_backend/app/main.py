@@ -23,6 +23,7 @@ if getattr(sys, 'frozen', False):
 # ----------------------------------------
 
 from app.api.router import router
+from app.config import settings, APP_VERSION
 from app.core.database import Base, engine
 from app.utils.exceptions import AppException
 
@@ -56,7 +57,6 @@ def _ensure_env_file():
         db_file = (_ROOT / "sequence_detection.db").resolve().as_posix()
         env_path.write_text(
             f"DATABASE_URL=sqlite:///{db_file}\n"
-            "APP_NAME=Sequence Detection Command Center\n"
             "DEBUG=True\n",
             encoding="utf-8",
         )
@@ -174,8 +174,8 @@ async def lifespan(app_instance):
 
 
 app = FastAPI(
-    title="Sequence Detection Command Center",
-    version="1.0",
+    title=settings.APP_NAME,
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -397,7 +397,7 @@ if os.path.exists(storage_dir):
 # ---------------------------------------------------
 @app.get("/")
 def health_check():
-    return {"status": "ready", "message": "Sequence Detection Backend Running", "data": None}
+    return {"status": "ready", "message": f"{settings.APP_NAME} Backend Running", "data": None}
 
 
 @app.get("/health")

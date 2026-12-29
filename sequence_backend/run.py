@@ -4,19 +4,9 @@ import os
 import sys
 import uvicorn
 from pathlib import Path
+from app.core.app_paths import get_user_data_dir
 
-
-def user_data_dir() -> Path:
-    if sys.platform == "win32":
-        root = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
-        base = Path(root or Path.home())
-        return base / "Sequence-Detection"
-
-    xdg = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local" / "state"))
-    return xdg / "sequence-detection"
-
-
-DATA_DIR = user_data_dir()
+DATA_DIR = get_user_data_dir()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE_PATH = DATA_DIR / "sequence_detection.db"
 

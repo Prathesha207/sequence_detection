@@ -90,10 +90,10 @@ export const Header: React.FC<HeaderProps> = ({
           <div className="flex flex-col justify-center min-w-0">
             <div className="flex items-center gap-1.5">
               <h1 className="font-bold text-xs sm:text-sm md:text-base text-[var(--text-primary)] tracking-tight whitespace-nowrap leading-none">
-                Sequence Detection
+                {__APP_CONFIG__.appName}
               </h1>
               <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] sm:text-[9.5px] font-bold tracking-wider bg-[var(--accent-pond-subtle)] text-[var(--accent-pond)] border border-[var(--border-color)] uppercase">
-                V4.2 PRO
+                V{__APP_CONFIG__.version}{__APP_CONFIG__.badge ? ` ${__APP_CONFIG__.badge}` : ''}
               </span>
             </div>
             <p className="text-[10px] sm:text-[11px] text-[var(--text-secondary)] font-medium whitespace-nowrap leading-tight mt-0.5">

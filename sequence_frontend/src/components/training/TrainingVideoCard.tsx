@@ -196,7 +196,7 @@ export const TrainingVideoCard: React.FC<TrainingVideoCardProps> = ({
 
         <div
           ref={containerRef}
-          className="relative flex-1 min-h-[200px] rounded-xl overflow-hidden bg-black mb-3.5 border border-[var(--border-color)] flex items-center justify-center"
+          className="relative flex-1 min-h-[260px] rounded-xl overflow-hidden bg-black border border-[var(--border-color)] flex items-center justify-center"
         >
           <video
             ref={videoRef}
@@ -206,7 +206,7 @@ export const TrainingVideoCard: React.FC<TrainingVideoCardProps> = ({
               onMetadataLoaded(e);
               requestAnimationFrame(syncVideoRect);
             }}
-            className="w-full h-full max-h-[380px] object-contain"
+            className="w-full h-full object-contain"
             playsInline
           />
 
@@ -255,35 +255,37 @@ export const TrainingVideoCard: React.FC<TrainingVideoCardProps> = ({
           )}
         </div>
 
-        <p
-          className="text-xs sm:text-sm font-bold text-[var(--text-primary)] truncate"
-          title={videoName || ''}
-        >
-          {videoName}
-        </p>
-        <p className="text-xs text-[var(--text-muted)] mt-0.5 font-medium">
-          {metadata && metadata.width > 0
-            ? `${metadata.width} × ${metadata.height} • `
-            : ''}
-          {metadata?.sizeFormatted || ''}
-          {metadata?.durationFormatted && metadata.durationFormatted !== '--:--'
-            ? ` • ${metadata.durationFormatted}`
-            : ''}
-          {roi
-            ? ` • ROI [${roi[0]}, ${roi[1]}, ${roi[2]}, ${roi[3]}]`
-            : ''}
-        </p>
-      </div>
+        <div className="mt-3 pt-2.5 border-t border-[var(--border-color)] flex items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0 flex-1">
+            <p
+              className="text-xs sm:text-sm font-bold text-[var(--text-primary)] truncate"
+              title={videoName || ''}
+            >
+              {videoName}
+            </p>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5 font-medium truncate">
+              {metadata && metadata.width > 0
+                ? `${metadata.width} × ${metadata.height} • `
+                : ''}
+              {metadata?.sizeFormatted || ''}
+              {metadata?.durationFormatted && metadata.durationFormatted !== '--:--'
+                ? ` • ${metadata.durationFormatted}`
+                : ''}
+              {roi
+                ? ` • ROI [${roi[0]}, ${roi[1]}, ${roi[2]}, ${roi[3]}]`
+                : ''}
+            </p>
+          </div>
 
-      <div className="mt-4 pt-3 border-t border-[var(--border-color)] shrink-0">
-        <button
-          type="button"
-          onClick={onReplaceVideo}
-          className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--accent-main)] hover:opacity-80 transition-opacity cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>{replaceLabel}</span>
-        </button>
+          <button
+            type="button"
+            onClick={onReplaceVideo}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-card)] text-xs font-bold text-[var(--accent-main)] hover:border-[var(--accent-main)] transition-colors cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>{replaceLabel}</span>
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -1,6 +1,11 @@
 @echo off
+setlocal enabledelayedexpansion
+cd /d "%~dp0"
+for /f "usebackq delims=" %%N in (`powershell -NoProfile -Command "try { (Get-Content 'app.config.json' -Raw | ConvertFrom-Json).appName } catch { 'Sequence Detection' }" 2^>nul`) do set "APP_NAME=%%N"
+if "%APP_NAME%"=="" set "APP_NAME=Sequence Detection"
+title %APP_NAME% - Build
 echo =======================================================
-echo     Sequence Detection Build (Windows Desktop App)
+echo     %APP_NAME% Build (Windows Desktop App)
 echo =======================================================
 cd /d "%~dp0sequence_backend"
 powershell -ExecutionPolicy Bypass -File build_windows_desktop.ps1

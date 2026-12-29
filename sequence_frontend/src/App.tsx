@@ -13,7 +13,7 @@ import { useInferenceStore } from './store/inferenceStore';
 import { AlertTriangle } from 'lucide-react';
 import { getApiBaseUrl } from './lib/api';
 import { cameraService } from './components/service/cameraService';
-import { resetBBoxCache, mapDetections } from './utils/mlDataMapper';
+import { mapDetections } from './utils/mlDataMapper';
 import { DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT } from './utils/constants';
 import { loadSessionState, saveSessionState, clearSessionState, clearVideoSessionState } from './utils/sessionPersistence';
 import { selectAndLoadModel, loadModelSteps } from './utils/modelService';
@@ -232,7 +232,6 @@ export default function App() {
     }
     setDetections([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     camera.setCameraStartingState('waking_camera');
     addLog('Step 1/3: Starting OAK Camera device (POST /oak/start)...', 'info');
 
@@ -500,7 +499,6 @@ export default function App() {
     setDetections([]);
     useInferenceStore.getState().resetStats();
     useInferenceStore.getState().setActiveModel('');
-    resetBBoxCache();
     setFramesProcessed(0);
     setFps(0);
     setUptimeSeconds(0);
@@ -681,7 +679,6 @@ export default function App() {
     setDetections([]);
     useInferenceStore.getState().resetStats();
     useInferenceStore.getState().setActiveModel('');
-    resetBBoxCache();
     inference.setFramesProcessed(0);
     inference.setFps(0);
     inference.setUptimeSeconds(0);
@@ -704,7 +701,6 @@ export default function App() {
     setSelectedDetectionId(null);
     setDetections([]);
     useInferenceStore.getState().resetStats();
-    resetBBoxCache();
     inference.setFramesProcessed(0);
     inference.setFps(0);
     inference.setUptimeSeconds(0);

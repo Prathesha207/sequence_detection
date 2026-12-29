@@ -129,27 +129,18 @@ def _read_saved_workspace_from_db() -> Optional[Path]:
     return None
 
 
-def _is_writable_dir(path: Path) -> bool:
-    try:
-        path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".sop_write_test"
-        probe.write_text("", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-        return True
-    except OSError:
-        return False
-
+from app.config import is_writable_dir
 
 def _default_writable_home() -> Path:
     try:
         from app.core.app_paths import APP_DIR
         cand = (APP_DIR / "sop_workspace").resolve()
-        if _is_writable_dir(cand):
+        if is_writable_dir(cand):
             return cand
     except Exception:
         pass
     home_cand = (Path.home() / "SOP_Inference").resolve()
-    if _is_writable_dir(home_cand):
+    if is_writable_dir(home_cand):
         return home_cand
     tmp_cand = (Path(tempfile.gettempdir()) / "sop_workspace").resolve()
     tmp_cand.mkdir(parents=True, exist_ok=True)
@@ -218,11 +209,11 @@ def prepare_environment() -> Dict[str, Any]:
         home: Optional[Path] = None
         if explicit:
             cand = Path(explicit).expanduser().resolve()
-            if _is_writable_dir(cand):
+            if is_writable_dir(cand):
                 home = cand
         if home is None:
             wheel_dir = _find_wheel_data_dir()
-            if wheel_dir is not None and _is_writable_dir(wheel_dir):
+            if wheel_dir is not None and is_writable_dir(wheel_dir):
                 home = wheel_dir
         if home is None:
             home = _default_writable_home()
@@ -417,8 +408,8 @@ def load(model_name: Optional[str] = None, force: bool = False) -> Dict[str, Any
         if not pre["ok"]:
             raise SequenceModelError(f"Model '{name}' cannot be loaded: " + ", ".join(pre["problems"]))
         model_root, model_source = _resolve_model_root(name, workspace_home)
-        if not _is_writable_dir(model_root):
-            writable_target = workspace_home if _is_writable_dir(workspace_home) else _default_writable_home()
+        if not is_writable_dir(model_root):
+            writable_target = workspace_home if is_writable_dir(workspace_home) else _default_writable_home()
             logger.info(f"[SEQ] Read-only model root '{model_root}' -> syncing to writable '{writable_target}'")
             model_root = _sync_readonly_package_to_writable(model_root, writable_target, name)
         unload()

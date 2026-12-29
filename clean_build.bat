@@ -1,17 +1,23 @@
 @echo off
 setlocal enabledelayedexpansion
-title Sequence Detection - Clean Build
+cd /d "%~dp0"
+for /f "usebackq tokens=1,2 delims=|" %%A in (`powershell -NoProfile -Command "try { $c = Get-Content 'app.config.json' -Raw | ConvertFrom-Json; $s = ($c.appName.ToLower() -replace '[^a-z0-9]+','-').Trim('-'); Write-Output ($c.appName + '|' + $s) } catch { Write-Output 'Sequence Detection|sequence-detection' }" 2^>nul`) do (
+    set "APP_NAME=%%A"
+    set "APP_SLUG=%%B"
+)
+if "%APP_NAME%"=="" set "APP_NAME=Sequence Detection"
+if "%APP_SLUG%"=="" set "APP_SLUG=sequence-detection"
+title %APP_NAME% - Clean Build
 echo =======================================================
-echo   Sequence Detection - CLEAN Build (Windows Desktop App)
+echo   %APP_NAME% - CLEAN Build (Windows Desktop App)
 echo =======================================================
 echo.
 echo This will clear ALL build caches and create a fresh build.
 echo.
 
-cd /d "%~dp0"
-
 REM ── 1. Kill any running backend / frontend processes ──
 echo [1/6] Killing stale processes...
+if not "%APP_SLUG%"=="" taskkill /F /IM "%APP_SLUG%.exe" 2>nul
 taskkill /F /IM "sequence-detection.exe" 2>nul
 taskkill /F /IM "backend.exe" 2>nul
 timeout /t 1 /nobreak >nul

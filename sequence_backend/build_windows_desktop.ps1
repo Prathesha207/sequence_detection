@@ -116,18 +116,7 @@ if ($Acceleration -eq 'cuda') {
 }
 
 # 2. Install backend + unified ML requirements + SAM2 (only when missing)
-$DepsOk = try {
-  & $VenvPython -c "
-import importlib.util as u
-pkgs = [
-    'fastapi', 'uvicorn', 'sqlalchemy', 'depthai', 'imageio_ffmpeg', 'PyInstaller',
-    'ultralytics', 'cv2', 'mediapipe', 'yaml', 'timm', 'transformers', 'tokenizers',
-    'accelerate', 'qwen_vl_utils', 'av', 'safetensors', 'huggingface_hub',
-    'scipy', 'sklearn', 'openpyxl', 'PIL'
-]
-print('OK' if all(u.find_spec(p) is not None for p in pkgs) else 'MISSING')
-" 2>$null
-} catch { 'MISSING' }
+$DepsOk = try { (& $VenvPython (Join-Path $BackendDir 'build_pyinstaller.py') --check-deps 2>$null) } catch { 'MISSING' }
 
 $ReqFile = Join-Path $BackendDir 'requirements.txt'
 if ($DepsOk -ne 'OK' -and (Test-Path $ReqFile)) {
@@ -184,48 +173,11 @@ if (-not $TargetWhlVer -or ($InstalledSopVer -ne $TargetWhlVer)) {
 }
 
 if (-not $SkipPyInstaller -or -not (Test-Path (Join-Path $BackendDir 'dist\backend\backend.exe'))) {
-  Push-Location $BackendDir
-  try {
-    Remove-Item -LiteralPath (Join-Path $BackendDir 'build') -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $BackendDir 'dist') -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $BackendDir 'backend.spec') -Force -ErrorAction SilentlyContinue
-
-    $PyInstallerArgs = @(
-      '--noconfirm', '--clean', '--onedir', '--name', 'backend', 'run.py'
-    )
-    foreach ($dataFolder in @('app/ml/config', 'app/ml/weights', 'app/ml/model')) {
-      if (Test-Path (Join-Path $BackendDir $dataFolder)) {
-        $PyInstallerArgs += @('--add-data', "$dataFolder;$dataFolder")
-      }
-    }
-    $PyInstallerArgs += @(
-      '--copy-metadata', 'torchvision',
-      '--copy-metadata', 'ultralytics',
-      '--copy-metadata', 'timm',
-      '--copy-metadata', 'transformers',
-      '--copy-metadata', 'tokenizers',
-      '--copy-metadata', 'accelerate',
-      '--copy-metadata', 'safetensors',
-      '--copy-metadata', 'huggingface_hub',
-      '--copy-metadata', 'scikit-learn',
-      '--copy-metadata', 'sop-sequence',
-      '--collect-all', 'app', '--collect-all', 'fastapi', '--collect-all', 'starlette', '--collect-all', 'uvicorn',
-      '--collect-all', 'sqlalchemy', '--collect-all', 'cv2', '--collect-all', 'torch', '--collect-all', 'torchvision',
-      '--collect-all', 'ultralytics', '--collect-all', 'depthai',
-      '--collect-all', 'av', '--collect-all', 'mediapipe',
-      '--collect-all', 'scipy', '--collect-all', 'sklearn', '--collect-all', 'imageio_ffmpeg',
-      '--collect-all', 'timm', '--collect-all', 'transformers', '--collect-all', 'tokenizers', '--collect-all', 'accelerate',
-      '--collect-all', 'qwen_vl_utils', '--collect-all', 'safetensors', '--collect-all', 'huggingface_hub',
-      '--collect-all', 'sam2', '--collect-all', 'hydra', '--collect-all', 'omegaconf', '--collect-all', 'iopath',
-      '--collect-all', 'supervision', '--collect-all', 'pycocotools',
-      '--collect-all', 'openpyxl', '--collect-all', 'sop_sequence'
-    )
-    $env:YOLO_AUTOINSTALL = 'false'
-    & $VenvPython -m PyInstaller @PyInstallerArgs
-    if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }
-  } finally { Pop-Location }
+  & $VenvPython (Join-Path $BackendDir 'build_pyinstaller.py') --build
+  if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }
 } else {
   Write-Host 'Reusing existing dist\backend...'
+  & $VenvPython (Join-Path $BackendDir 'build_pyinstaller.py') --optimize-only
 }
 
 $IconIco = Join-Path $FrontendDir 'public\icon.ico'
@@ -233,28 +185,26 @@ if (-not (Test-Path $IconIco)) {
   & $VenvPython (Join-Path $FrontendDir 'public\generate_icons.py')
 }
 
-$BackendDist = Join-Path $BackendDir 'dist\backend'
-if (Test-Path $BackendDist) {
-  Write-Host 'Optimizing dist\backend by removing non-runtime development files...'
-  Get-ChildItem -Path $BackendDist -Recurse -Include *.lib, *.pdb, *.exp, *.a -File | Remove-Item -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\torch\include') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\torch\testing') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\torch\test') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\torch\bin') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\jaxlib') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\psycopg2_binary.libs') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\hf_xet') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\_polars_runtime_32') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\app\ml\output') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath (Join-Path $BackendDist '_internal\app\unused') -Recurse -Force -ErrorAction SilentlyContinue
-}
+$RepoRoot = Split-Path -Parent $BackendDir
+$AppConfigPath = Join-Path $RepoRoot 'app.config.json'
+$AppCfg = if (Test-Path $AppConfigPath) {
+  try { Get-Content $AppConfigPath -Raw | ConvertFrom-Json } catch { $null }
+} else { $null }
+$AppName = if ($AppCfg -and $AppCfg.appName) { [string]$AppCfg.appName } else { 'Sequence Detection' }
+$AppVersion = if ($AppCfg -and $AppCfg.version) { [string]$AppCfg.version } else { '1.0.0' }
+$AppPublisher = if ($AppCfg -and $AppCfg.publisher) { [string]$AppCfg.publisher } else { 'Sequence-Detection' }
+$AppSlug = (($AppName.ToLower() -replace '[^a-z0-9]+', '-').Trim('-'))
+if (-not $AppSlug) { $AppSlug = 'sequence-detection' }
 
 Push-Location $FrontendDir
 try {
   Remove-Item -LiteralPath (Join-Path $FrontendDir 'dist_app\win-unpacked') -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -Path (Join-Path $FrontendDir 'dist_app\*.nsis.7z*') -Force -ErrorAction SilentlyContinue
-  Remove-Item -Path (Join-Path $FrontendDir 'dist_app\Sequence-Detection*') -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -Path (Join-Path $FrontendDir 'dist_app\Sequence-AI*') -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -Path (Join-Path $FrontendDir 'dist_app\*.exe') -Force -ErrorAction SilentlyContinue
+  Remove-Item -Path (Join-Path $FrontendDir 'dist_app\*.bin') -Force -ErrorAction SilentlyContinue
+  Remove-Item -Path (Join-Path $FrontendDir 'dist_app\*.zip') -Force -ErrorAction SilentlyContinue
+  Remove-Item -Path (Join-Path $FrontendDir 'dist_app\*.blockmap') -Force -ErrorAction SilentlyContinue
+  Remove-Item -Path (Join-Path $FrontendDir 'dist_app\*.yml') -Force -ErrorAction SilentlyContinue
 
   if (-not (Test-Path (Join-Path $FrontendDir 'node_modules'))) {
     & npm.cmd ci --include=optional
@@ -263,8 +213,45 @@ try {
       & npm.cmd install --include=optional
     }
   }
-  & npm.cmd run package:win:x64
-  if ($LASTEXITCODE -ne 0) { throw 'electron-builder NSIS packaging failed.' }
+
+  if ($Acceleration -eq 'cuda') {
+    # 32-bit makensis.exe cannot mmap single >2 GiB CUDA archives; use Inno Setup (DiskSpanning) or portable ZIP64.
+    $IsccExe = $null
+    $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($isccCmd) { $IsccExe = $isccCmd.Source }
+    if (-not $IsccExe) {
+      foreach ($cand in @(
+        'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+        'C:\Program Files\Inno Setup 6\ISCC.exe',
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+      )) {
+        if (Test-Path $cand) { $IsccExe = $cand; break }
+      }
+    }
+
+    if ($IsccExe) {
+      Write-Host "CUDA build exceeds NSIS 2 GiB mmap limit; packaging win-unpacked + Inno Setup ($IsccExe)..."
+      & npm.cmd run package:win:dir:x64
+      if ($LASTEXITCODE -ne 0) { throw 'electron-builder win-unpacked packaging failed.' }
+      $OutputBase = "$AppName-$AppVersion-win-x64-cuda-setup"
+      & $IsccExe `
+        "/DMyAppName=$AppName" `
+        "/DMyAppVersion=$AppVersion" `
+        "/DMyAppPublisher=$AppPublisher" `
+        "/DMyAppExeName=$AppSlug.exe" `
+        "/DMyOutputBase=$OutputBase" `
+        (Join-Path $FrontendDir 'installer.iss')
+      if ($LASTEXITCODE -ne 0) { throw 'Inno Setup CUDA installer compilation failed.' }
+    } else {
+      Write-Host 'CUDA build exceeds NSIS 2 GiB mmap limit and Inno Setup 6 (ISCC.exe) was not found.'
+      Write-Host 'Packaging portable ZIP64 + win-unpacked instead (install Inno Setup 6 for setup.exe)...'
+      & npm.cmd run package:win:zip:x64
+      if ($LASTEXITCODE -ne 0) { throw 'electron-builder Windows ZIP packaging failed.' }
+    }
+  } else {
+    & npm.cmd run package:win:x64
+    if ($LASTEXITCODE -ne 0) { throw 'electron-builder NSIS packaging failed.' }
+  }
 } finally { Pop-Location }
 
-Write-Host "Installer ready in $FrontendDir\dist_app"
+Write-Host "Artifacts ready in $FrontendDir\dist_app"

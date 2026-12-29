@@ -15,7 +15,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({ isOpen, onClose }) => {
       onClose={onClose}
       maxWidth="xl"
       icon={<BookOpen className="w-4 h-4 text-[var(--accent-pond)]" />}
-      title="Sequence Detection • User Guide"
+      title={`${__APP_CONFIG__.appName} • User Guide`}
       description="Sequence Tracking & Anomaly Detection"
       footer={
         <Button

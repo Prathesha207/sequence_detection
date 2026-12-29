@@ -74,16 +74,6 @@ def exit_training() -> None:
         _state["active_pid"] = None
 
 
-def get_active_pid():
-    with _lock:
-        return _state["active_pid"]
-
-
-def get_active_session_id():
-    with _lock:
-        return _state["active_session_id"]
-
-
 # ---------------- NEW: video vs camera inference exclusion ----------------
 
 def try_enter_inference(kind: str) -> bool:

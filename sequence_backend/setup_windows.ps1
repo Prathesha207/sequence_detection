@@ -10,11 +10,6 @@ param(
 # ==============================================================================
 $ErrorActionPreference = 'Continue'
 
-Write-Host "=======================================================" -ForegroundColor Cyan
-Write-Host "     Sequence Detection - Automated Setup (Windows)    " -ForegroundColor Cyan
-Write-Host "=======================================================" -ForegroundColor Cyan
-Write-Host ""
-
 # Determine directories
 $BackendDir = if ($MyInvocation.MyCommand.Path) {
     Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -23,6 +18,13 @@ $BackendDir = if ($MyInvocation.MyCommand.Path) {
 }
 $ProjectRoot = Split-Path -Parent $BackendDir
 $FrontendDir = Join-Path $ProjectRoot 'sequence_frontend'
+$AppName = try { ((Get-Content (Join-Path $ProjectRoot 'app.config.json') -Raw | ConvertFrom-Json).appName) } catch { 'Sequence Detection' }
+if (-not $AppName) { $AppName = 'Sequence Detection' }
+
+Write-Host "=======================================================" -ForegroundColor Cyan
+Write-Host "     $AppName - Automated Setup (Windows)" -ForegroundColor Cyan
+Write-Host "=======================================================" -ForegroundColor Cyan
+Write-Host ""
 
 Write-Host "[SETUP] Backend Directory : $BackendDir"
 Write-Host "[SETUP] Frontend Directory: $FrontendDir"

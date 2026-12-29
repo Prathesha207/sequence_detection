@@ -81,15 +81,6 @@ def _get_or_create_session(
         return session
 
 
-def cleanup_stale_sessions(max_idle_seconds: int = _SESSION_IDLE_TIMEOUT_SEC) -> None:
-    """Evict stale disconnected camera sessions."""
-    now = time.time()
-    stale = [sid for sid, s in list(_sessions.items()) if now - s.get("last_active", now) > max_idle_seconds]
-    for sid in stale:
-        logger.info(f"Evicting stale camera session {sid}")
-        clear_session(sid)
-
-
 def _control_stats(session_id: str, status: str, error: Optional[str] = None,
                    frames_processed: int = 0) -> Dict[str, Any]:
     out: Dict[str, Any] = {

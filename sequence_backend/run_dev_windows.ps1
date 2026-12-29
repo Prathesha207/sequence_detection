@@ -14,9 +14,11 @@ $ProjectRoot = Split-Path -Parent $BackendDir
 $FrontendDir = Join-Path $ProjectRoot 'sequence_frontend'
 $VenvPython = Join-Path $BackendDir '.venv\Scripts\python.exe'
 $SetupScript = Join-Path $BackendDir 'setup_windows.ps1'
+$AppName = try { ((Get-Content (Join-Path $ProjectRoot 'app.config.json') -Raw | ConvertFrom-Json).appName) } catch { 'Sequence Detection' }
+if (-not $AppName) { $AppName = 'Sequence Detection' }
 
 Write-Host "=======================================================" -ForegroundColor Cyan
-Write-Host "    Starting Sequence Detection Development Mode       " -ForegroundColor Cyan
+Write-Host "    Starting $AppName Development Mode" -ForegroundColor Cyan
 Write-Host "=======================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -67,7 +69,7 @@ function Stop-LingeringDevServers {
     try {
         $CmdProcs = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue
         foreach ($cp in $CmdProcs) {
-            if ($cp.ProcessId -ne $PID -and (($cp.CommandLine -like "*Sequence Detection - Backend API*") -or ($cp.CommandLine -like "*Sequence Detection - Frontend UI*"))) {
+            if ($cp.ProcessId -ne $PID -and (($cp.CommandLine -like "*$AppName - Backend API*") -or ($cp.CommandLine -like "*$AppName - Frontend UI*") -or ($cp.CommandLine -like "*Sequence Detection - Backend API*") -or ($cp.CommandLine -like "*Sequence Detection - Frontend UI*"))) {
                 Write-Host "  Closing previous console window (PID $($cp.ProcessId))..." -ForegroundColor Yellow
                 Stop-Process -Id $cp.ProcessId -Force -ErrorAction SilentlyContinue
             }
@@ -261,17 +263,17 @@ if ($Port -ne $TargetPort) {
 # 6. Start Backend and Frontend in dedicated console windows
 # ------------------------------------------------------------------------------
 Write-Host ""
-Write-Host "[1/2] Starting Sequence Detection Backend API (Port $Port)..." -ForegroundColor Cyan
+Write-Host "[1/2] Starting $AppName Backend API (Port $Port)..." -ForegroundColor Cyan
 $BackendCmd = "`"$VenvPython`" -m uvicorn app.main:app --reload --reload-dir app --reload-exclude .venv* --reload-exclude data* --reload-exclude recordings* --port $Port"
-Start-Process -FilePath "cmd.exe" -ArgumentList "/k", "title Sequence Detection - Backend API && $BackendCmd" -WorkingDirectory $BackendDir
+Start-Process -FilePath "cmd.exe" -ArgumentList "/k", "title $AppName - Backend API && $BackendCmd" -WorkingDirectory $BackendDir
 
-Write-Host "[2/2] Starting Sequence Detection Frontend UI (Port 5173)..." -ForegroundColor Cyan
+Write-Host "[2/2] Starting $AppName Frontend UI (Port 5173)..." -ForegroundColor Cyan
 $FrontendCmd = "set VITE_API_BASE_URL=http://localhost:$Port && npm run dev"
-Start-Process -FilePath "cmd.exe" -ArgumentList "/k", "title Sequence Detection - Frontend UI && $FrontendCmd" -WorkingDirectory $FrontendDir
+Start-Process -FilePath "cmd.exe" -ArgumentList "/k", "title $AppName - Frontend UI && $FrontendCmd" -WorkingDirectory $FrontendDir
 
 Write-Host ""
 Write-Host "=======================================================" -ForegroundColor Green
-Write-Host "[SUCCESS] Sequence Detection development servers started!" -ForegroundColor Green
+Write-Host "[SUCCESS] $AppName development servers started!" -ForegroundColor Green
 Write-Host ""
 Write-Host "  Frontend Application : http://localhost:5173" -ForegroundColor White
 Write-Host "  Backend Health Check : http://localhost:$Port/health" -ForegroundColor White

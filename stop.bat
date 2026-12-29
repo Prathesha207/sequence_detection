@@ -1,8 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
-title Stop Sequence Detection
-
 cd /d "%~dp0"
+for /f "usebackq delims=" %%N in (`powershell -NoProfile -Command "try { (Get-Content 'app.config.json' -Raw | ConvertFrom-Json).appName } catch { 'Sequence Detection' }" 2^>nul`) do set "APP_NAME=%%N"
+if "%APP_NAME%"=="" set "APP_NAME=Sequence Detection"
+title Stop %APP_NAME%
 
 where powershell >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (

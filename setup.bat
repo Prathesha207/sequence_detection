@@ -1,13 +1,14 @@
 @echo off
 setlocal enabledelayedexpansion
-title Sequence Detection Setup
+cd /d "%~dp0"
+for /f "usebackq delims=" %%N in (`powershell -NoProfile -Command "try { (Get-Content 'app.config.json' -Raw | ConvertFrom-Json).appName } catch { 'Sequence Detection' }" 2^>nul`) do set "APP_NAME=%%N"
+if "%APP_NAME%"=="" set "APP_NAME=Sequence Detection"
+title %APP_NAME% Setup
 
 echo =======================================================
-echo        Sequence Detection Setup (Windows)
+echo        %APP_NAME% Setup (Windows)
 echo =======================================================
 echo.
-
-cd /d "%~dp0"
 
 where powershell >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
@@ -29,6 +30,6 @@ if %ERRORLEVEL% NEQ 0 (
 echo.
 echo =======================================================
 echo [SUCCESS] Setup completed successfully!
-echo To launch Sequence Detection, simply double-click run.bat
+echo To launch %APP_NAME%, simply double-click run.bat
 echo =======================================================
 pause

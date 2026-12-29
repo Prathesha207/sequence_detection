@@ -2,7 +2,6 @@ import { useState, useEffect } from 'react';
 import { getApiBaseUrl } from '../lib/api';
 import { HEALTH_POLL_INTERVAL_MS } from '../utils/constants';
 
-export const INITIALIZED_STORAGE_KEY = 'sequence_detection_initialized';
 // Session key: survives Ctrl+R refresh but clears when the window/tab is actually closed
 const SESSION_INITIALIZED_KEY = 'sequence_detection_session_initialized';
 

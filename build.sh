@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+APP_NAME="$(python3 -c "import json; print(json.load(open('$SCRIPT_DIR/app.config.json'))['appName'])" 2>/dev/null || echo 'Sequence Detection')"
+
 echo "======================================================="
-echo "   Sequence Detection Build (Linux Desktop App)"
+echo "   $APP_NAME Build (Linux Desktop App)"
 echo "======================================================="
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$SCRIPT_DIR/sequence_backend"
 chmod +x build_linux_desktop.sh
 ./build_linux_desktop.sh

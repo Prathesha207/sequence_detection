@@ -516,12 +516,6 @@ def start_recording(
     return session.video_path
 
 
-def write_frame(session_id: str, frame) -> None:
-    session = active_recordings.get(session_id)
-    if session:
-        session.add_frame(frame)
-
-
 def stop_recording(session_id: str) -> dict:
     session = active_recordings.pop(session_id, None)
     if not session:
